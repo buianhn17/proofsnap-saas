@@ -16,6 +16,7 @@
     "@tanstack/react-virtual": "^3.14.10",
     "axios": "^1.19.0",
     "browser-image-compression": "^2.0.2",
+    "libraw-wasm": "^1.6.0",
     "onnxruntime-web": "1.30.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",

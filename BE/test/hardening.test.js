@@ -15,6 +15,7 @@ const { test, before, after } = require("node:test");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const request = require("supertest");
+const { deviceCookie } = require("./helpers/clientDevice");
 const sharp = require("sharp");
 const { loadEnv } = require("../src/config/env");
 
@@ -110,7 +111,7 @@ function clientCookie(albumId, name = "Khách Kiểm Thử", phone = "0900000001
     { role: "client", albumId, clientName: name, clientPhone: phone },
     process.env.JWT_SECRET
   );
-  return `client_session_token=${token}`;
+  return `client_session_token=${token}; ${deviceCookie(albumId, phone)}`;
 }
 
 async function tinyJpeg() {

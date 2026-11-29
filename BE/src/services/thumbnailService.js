@@ -18,6 +18,16 @@ function resolveSizePreset(size) {
   return SIZE_PRESETS[size] ?? null;
 }
 
+/**
+ * File Drive làm nguồn cho 1 mức size: "thumb" dùng thumbnail đã tách sẵn lúc upload (Image
+ * Engine — vài chục KB) nếu ảnh có, còn lại dùng bản preview. Ảnh upload trước khi có
+ * thumbnail riêng vẫn thu nhỏ từ preview như cũ.
+ */
+function sourceFileIdForSize(photo, size) {
+  if (size === "thumb" && photo.thumbnail_drive_file_id) return photo.thumbnail_drive_file_id;
+  return photo.drive_file_id;
+}
+
 async function resizeToLongEdge(buffer, maxEdgePx, quality) {
   return sharp(buffer)
     .resize({
@@ -30,4 +40,9 @@ async function resizeToLongEdge(buffer, maxEdgePx, quality) {
     .toBuffer();
 }
 
-module.exports = { resolveSizePreset, resizeToLongEdge, DOWNLOAD_OPTIMIZED_PRESET };
+module.exports = {
+  resolveSizePreset,
+  resizeToLongEdge,
+  sourceFileIdForSize,
+  DOWNLOAD_OPTIMIZED_PRESET,
+};

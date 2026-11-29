@@ -16,6 +16,16 @@ CREATE TABLE photographers (
     display_name                    TEXT,
     drive_root_folder_id            TEXT,               -- folder gốc trên Drive PTG chứa các album
     oauth_refresh_token_encrypted   TEXT NOT NULL,       -- PHẢI mã hóa (AES) trước khi lưu, không lưu plaintext
+    -- Sprint 4 (migration 016): custom branding trên Client Portal
+    brand_name            TEXT CHECK (brand_name IS NULL OR char_length(brand_name) <= 80),
+    brand_accent_color    TEXT CHECK (brand_accent_color IS NULL OR brand_accent_color ~ '^#[0-9a-fA-F]{6}$'),
+    brand_logo            BYTEA,
+    brand_logo_mime       TEXT CHECK (brand_logo_mime IS NULL OR brand_logo_mime IN ('image/png', 'image/jpeg', 'image/webp')),
+    brand_website         TEXT CHECK (brand_website IS NULL OR char_length(brand_website) <= 200),
+    brand_contact_phone   TEXT CHECK (brand_contact_phone IS NULL OR char_length(brand_contact_phone) <= 25),
+    brand_welcome_message TEXT CHECK (brand_welcome_message IS NULL OR char_length(brand_welcome_message) <= 1000),
+    brand_hide_platform   BOOLEAN NOT NULL DEFAULT false,
+    brand_updated_at      TIMESTAMPTZ,
     created_at                      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -63,6 +73,14 @@ CREATE TABLE albums (
                                                                 -- áp dụng mặc định cho mọi client trong album,
                                                                 -- xem thêm ghi chú tại clients.is_minor_flagged
     status                    TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived')),
+    -- Sprint 3 (migration 015): ngoài preview + thumbnail, lưu thêm file gốc JPG/RAW lên Drive
+    storage_policy            TEXT NOT NULL DEFAULT 'preview_only'
+                              CHECK (storage_policy IN ('preview_only','preview_jpg','preview_raw','preview_jpg_raw')),
+    -- Sprint 4 (migration 016): loại album + quyền khách, chọn ảnh cá nhân/nhóm, lời chào
+    album_type                TEXT NOT NULL DEFAULT 'proofing' CHECK (album_type IN ('proofing','delivery','event')),
+    client_permissions        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    selection_mode            TEXT NOT NULL DEFAULT 'individual' CHECK (selection_mode IN ('individual','group')),
+    welcome_message           TEXT CHECK (welcome_message IS NULL OR char_length(welcome_message) <= 1000),
     created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT chk_pin_consistency CHECK (
@@ -122,6 +140,36 @@ CREATE TABLE photos (
                            CHECK (face_index_status IN ('pending','done','failed','skipped')),  -- skipped: album vị thành niên (migration 011)
     face_index_attempts    SMALLINT NOT NULL DEFAULT 0,
     client_upload_id       UUID,                        -- chống upload trùng khi trình duyệt thử lại
+    -- Image Engine (migration 014): original ở máy PTG, preview + thumbnail trên Drive
+    original_filename          TEXT,                    -- tên file gốc đầy đủ (IMG_0001.CR3)
+    original_format            TEXT,                    -- đuôi file gốc viết thường: cr3, nef, jpg...
+    original_size_bytes        BIGINT,
+    original_checksum          TEXT CHECK (original_checksum ~ '^[0-9a-f]{64}$'),  -- SHA-256 file gốc
+    source_kind                TEXT CHECK (source_kind IN ('jpeg', 'raw_preview', 'raw_decoded')),
+    stored_base_filename       TEXT,                    -- tên duy nhất trong album: "IMG_0001 (2)" khi trùng
+    thumbnail_drive_file_id    TEXT,                    -- JPG ~480px trong thư mục "_thumbnails"
+    exif_captured_at           TIMESTAMPTZ,             -- giờ gốc của máy ảnh (chưa chỉnh lệch)
+    camera_time_offset_seconds INTEGER NOT NULL DEFAULT 0,  -- captured_at = exif_captured_at + offset
+    camera_make                TEXT,
+    camera_model               TEXT,
+    camera_serial              TEXT,
+    lens_model                 TEXT,
+    focal_length_mm            REAL,
+    f_number                   REAL,
+    exposure_time_s            REAL,
+    iso                        INTEGER,
+    camera_key                 TEXT GENERATED ALWAYS AS (
+        COALESCE(camera_make, '') || '|' || COALESCE(camera_model, '') || '|' || COALESCE(camera_serial, '')
+    ) STORED,
+    -- Sprint 3 (migration 015): file gốc trên Drive theo storage_policy của album + nguồn ảnh
+    original_jpg_drive_file_id TEXT,
+    original_jpg_size_bytes    BIGINT,
+    raw_drive_file_id          TEXT,
+    raw_filename               TEXT,
+    raw_size_bytes             BIGINT,
+    import_source              TEXT NOT NULL DEFAULT 'upload'
+                               CHECK (import_source IN ('upload', 'drive_import', 'zip')),
+    source_drive_file_id       TEXT,                    -- file Drive gốc khi import qua Google Picker
     created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (album_id, drive_file_id)
 );
@@ -133,6 +181,34 @@ CREATE UNIQUE INDEX idx_photos_client_upload ON photos(album_id, client_upload_i
 CREATE INDEX idx_photos_face_index_pending ON photos(face_index_status)
     WHERE face_index_status = 'pending';
 CREATE INDEX idx_photos_album_order ON photos(album_id, captured_at, original_base_filename);
+CREATE UNIQUE INDEX idx_photos_album_checksum ON photos(album_id, original_checksum)
+    WHERE original_checksum IS NOT NULL;
+CREATE UNIQUE INDEX idx_photos_album_stored_name ON photos(album_id, lower(stored_base_filename))
+    WHERE stored_base_filename IS NOT NULL;
+CREATE INDEX idx_photos_album_camera ON photos(album_id, camera_key);
+CREATE UNIQUE INDEX idx_photos_album_source_drive ON photos(album_id, source_drive_file_id)
+    WHERE source_drive_file_id IS NOT NULL;
+
+-- Phiên upload resumable của Google Drive cho file gốc lớn (migration 015)
+CREATE TABLE upload_sessions (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    photographer_id   UUID NOT NULL REFERENCES photographers(id) ON DELETE CASCADE,
+    album_id          UUID NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    photo_id          UUID NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    kind              TEXT NOT NULL CHECK (kind IN ('original_jpg', 'raw')),
+    filename          TEXT NOT NULL,
+    mime_type         TEXT NOT NULL,
+    total_bytes       BIGINT NOT NULL CHECK (total_bytes > 0),
+    received_bytes    BIGINT NOT NULL DEFAULT 0 CHECK (received_bytes >= 0),
+    drive_session_uri TEXT NOT NULL,
+    drive_file_id     TEXT,
+    status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'aborted')),
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at        TIMESTAMPTZ NOT NULL DEFAULT now() + interval '6 days'
+);
+CREATE UNIQUE INDEX idx_upload_sessions_active ON upload_sessions (photo_id, kind) WHERE status = 'active';
+CREATE INDEX idx_upload_sessions_photographer ON upload_sessions (photographer_id);
 
 ALTER TABLE burst_clusters
     ADD CONSTRAINT fk_burst_best_photo
@@ -211,10 +287,41 @@ CREATE TABLE client_password_reset_tokens (
 --     theo tài khoản dù khách đổi thiết bị (giải quyết vấn đề trùng client
 --     theo cùng 1 người mà mình nêu ở tin trước).
 -- ------------------------------------------------------------
+-- Sprint 4 (migration 016): nhóm chọn ảnh chung + link mời cá nhân
+CREATE TABLE selection_groups (
+    id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    album_id              UUID NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    name                  TEXT NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 80),
+    max_selectable_photos INTEGER CHECK (max_selectable_photos IS NULL OR max_selectable_photos > 0),
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX idx_selection_groups_album_name ON selection_groups (album_id, lower(name));
+
+CREATE TABLE album_invites (
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    album_id         UUID NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    token_hash       TEXT NOT NULL UNIQUE CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+    token_encrypted  TEXT NOT NULL,
+    label            TEXT NOT NULL CHECK (char_length(btrim(label)) BETWEEN 1 AND 120),
+    client_name      TEXT CHECK (client_name IS NULL OR char_length(client_name) <= 120),
+    client_phone     TEXT CHECK (client_phone IS NULL OR char_length(client_phone) <= 25),
+    group_id         UUID REFERENCES selection_groups(id) ON DELETE SET NULL,
+    permissions      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    expires_at       TIMESTAMPTZ,
+    max_uses         INTEGER CHECK (max_uses IS NULL OR max_uses > 0),
+    use_count        INTEGER NOT NULL DEFAULT 0,
+    revoked_at       TIMESTAMPTZ,
+    last_used_at     TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_album_invites_album ON album_invites (album_id);
+
 CREATE TABLE clients (
     id                       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     album_id                 UUID NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
     client_account_id        UUID NOT NULL REFERENCES client_accounts(id) ON DELETE CASCADE,
+    group_id                 UUID REFERENCES selection_groups(id) ON DELETE SET NULL,  -- migration 016
+    invite_id                UUID REFERENCES album_invites(id) ON DELETE SET NULL,     -- migration 016
     face_search_consent_at   TIMESTAMPTZ,               -- BẮT BUỘC not null trước khi cho phép AI Face Search, riêng theo từng album
     is_minor_flagged         BOOLEAN,                    -- override cho riêng client này; NULL = dùng theo
                                                             -- albums.is_minor_album (mặc định). Chỉ set giá trị
@@ -225,6 +332,7 @@ CREATE TABLE clients (
 );
 CREATE INDEX idx_clients_album ON clients(album_id);
 CREATE INDEX idx_clients_account ON clients(client_account_id);
+CREATE INDEX idx_clients_group ON clients (group_id) WHERE group_id IS NOT NULL;
 -- Tên/SĐT hiển thị trên watermark lấy qua JOIN clients -> client_accounts,
 -- không duplicate ở bảng này nữa (tránh 2 nguồn sự thật lệch nhau).
 -- Lưu ý pháp lý (mục 6.2, 9.1): mọi lệnh gọi AI Face Search phải kiểm tra
@@ -369,6 +477,106 @@ CREATE TABLE show_submissions (
 );
 CREATE INDEX idx_show_submissions_show ON show_submissions (show_id, crew_type, submitted_at);
 CREATE INDEX idx_show_submissions_crew ON show_submissions (crew_user_id);
+
+-- ------------------------------------------------------------
+-- Sprint 5 (migration 017): hậu kỳ — phiên bản ảnh, giao việc editor, khách duyệt, bàn giao
+-- ------------------------------------------------------------
+
+CREATE TABLE edit_tasks (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    album_id          UUID NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    title             TEXT NOT NULL CHECK (char_length(btrim(title)) BETWEEN 1 AND 160),
+    assignee_name     TEXT NOT NULL CHECK (char_length(btrim(assignee_name)) BETWEEN 1 AND 120),
+    assignee_contact  TEXT CHECK (assignee_contact IS NULL OR char_length(assignee_contact) <= 160),
+    instructions      TEXT CHECK (instructions IS NULL OR char_length(instructions) <= 4000),
+    due_at            TIMESTAMPTZ,
+    status            TEXT NOT NULL DEFAULT 'todo'
+                      CHECK (status IN ('todo', 'in_progress', 'review', 'done', 'cancelled')),
+    token_hash        TEXT NOT NULL UNIQUE CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+    token_encrypted   TEXT NOT NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_edit_tasks_album ON edit_tasks (album_id);
+
+CREATE TABLE edit_task_photos (
+    task_id   UUID NOT NULL REFERENCES edit_tasks(id) ON DELETE CASCADE,
+    photo_id  UUID NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    added_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, photo_id)
+);
+CREATE INDEX idx_edit_task_photos_photo ON edit_task_photos (photo_id);
+
+CREATE TABLE photo_versions (
+    id                       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    photo_id                 UUID NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    version_number           INTEGER NOT NULL CHECK (version_number > 0),
+    drive_file_id            TEXT NOT NULL,
+    preview_drive_file_id    TEXT,
+    thumbnail_drive_file_id  TEXT,
+    filename                 TEXT NOT NULL CHECK (char_length(filename) <= 255),
+    size_bytes               BIGINT,
+    width                    INTEGER,
+    height                   INTEGER,
+    checksum                 TEXT CHECK (checksum IS NULL OR checksum ~ '^[0-9a-f]{64}$'),
+    note                     TEXT CHECK (note IS NULL OR char_length(note) <= 2000),
+    task_id                  UUID REFERENCES edit_tasks(id) ON DELETE SET NULL,
+    uploaded_by              TEXT NOT NULL CHECK (uploaded_by IN ('photographer', 'editor')),
+    uploader_name            TEXT,
+    match_method             TEXT CHECK (match_method IN ('manual', 'filename', 'capture_time')),
+    review_status            TEXT NOT NULL DEFAULT 'pending'
+                             CHECK (review_status IN ('pending', 'approved', 'changes_requested')),
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (photo_id, version_number)
+);
+CREATE INDEX idx_photo_versions_task ON photo_versions (task_id) WHERE task_id IS NOT NULL;
+-- Nộp lại đúng file đã nộp (trình duyệt thử lại) -> không tạo phiên bản trùng.
+CREATE UNIQUE INDEX idx_photo_versions_checksum
+    ON photo_versions (photo_id, checksum) WHERE checksum IS NOT NULL;
+
+CREATE TABLE version_reviews (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    version_id  UUID NOT NULL REFERENCES photo_versions(id) ON DELETE CASCADE,
+    client_id   UUID NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    decision    TEXT NOT NULL CHECK (decision IN ('approved', 'changes_requested')),
+    comment     TEXT CHECK (comment IS NULL OR char_length(comment) <= 2000),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_version_reviews_version ON version_reviews (version_id, created_at);
+
+ALTER TABLE photos
+    ADD COLUMN final_version_id UUID REFERENCES photo_versions(id) ON DELETE SET NULL;
+
+CREATE TABLE deliveries (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    album_id     UUID NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    title        TEXT NOT NULL CHECK (char_length(btrim(title)) BETWEEN 1 AND 160),
+    note         TEXT CHECK (note IS NULL OR char_length(note) <= 2000),
+    photo_count  INTEGER NOT NULL DEFAULT 0,
+    total_bytes  BIGINT NOT NULL DEFAULT 0,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_deliveries_album ON deliveries (album_id, created_at DESC);
+
+CREATE TABLE delivery_items (
+    delivery_id  UUID NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+    photo_id     UUID NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    version_id   UUID REFERENCES photo_versions(id) ON DELETE SET NULL,
+    PRIMARY KEY (delivery_id, photo_id)
+);
+
+CREATE TABLE delivery_downloads (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    album_id     UUID NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    delivery_id  UUID REFERENCES deliveries(id) ON DELETE SET NULL,
+    client_id    UUID REFERENCES clients(id) ON DELETE SET NULL,
+    client_name  TEXT,
+    kind         TEXT NOT NULL CHECK (kind IN ('zip', 'photo')),
+    photo_count  INTEGER NOT NULL DEFAULT 0,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_delivery_downloads_album ON delivery_downloads (album_id, created_at DESC);
+
 
 -- ============================================================
 -- GHI CHÚ: cache ảnh đã watermark (mục 6.3) đặt ở Redis theo đúng

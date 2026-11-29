@@ -58,6 +58,17 @@ const PROBES = {
   "010": () => columnExists("show_members", "role_type"),
   "012": () => columnExists("clients", "payment_status"),
   "013": () => columnExists("photographers", "clients_seen_at"),
+  "014": () => ({
+    text: `SELECT to_regclass('idx_photos_album_stored_name') IS NOT NULL
+             AND EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('photos') AND attname = 'camera_key' AND NOT attisdropped
+             ) AS applied`,
+  }),
+  "015": () => tableExists("upload_sessions"),
+  "016": () => tableExists("album_invites"),
+  "017": () => tableExists("photo_versions"),
+  "020": () => columnExists("studio_shows", "raw_zip_name_template"),
   "011": () => ({
     text: `SELECT EXISTS (
              SELECT 1 FROM pg_constraint

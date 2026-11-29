@@ -1,6 +1,9 @@
 const express = require("express");
 const authController = require("../controllers/authController");
 const { requireAuth } = require("../middlewares/authMiddleware");
+const { rateLimit } = require("../middlewares/rateLimit");
+
+const oauthLimit = rateLimit({ name: "oauth", windowSeconds: 600, max: 30 });
 
 const router = express.Router();
 
@@ -14,7 +17,7 @@ const router = express.Router();
  *       302:
  *         description: Redirect sang màn hình đồng ý của Google
  */
-router.get("/google", authController.googleLogin);
+router.get("/google", oauthLimit, authController.googleLogin);
 
 /**
  * @swagger
@@ -32,7 +35,7 @@ router.get("/google", authController.googleLogin);
  *       302:
  *         description: Set cookie session rồi redirect về FE (/admin/albums khi thành công, /admin/login?error=... khi thất bại)
  */
-router.get("/google/callback", authController.googleCallback);
+router.get("/google/callback", oauthLimit, authController.googleCallback);
 
 /**
  * @swagger
@@ -63,5 +66,21 @@ router.get("/me", requireAuth, authController.me);
  *       - cookieAuth: []
  */
 router.post("/logout", authController.logout);
+
+/**
+ * @swagger
+ * /api/auth/logout-all:
+ *   post:
+ *     summary: Đăng xuất khỏi MỌI thiết bị (mọi phiên cũ của photographer hết hiệu lực ngay)
+ *     tags: [Auth]
+ *     security:
+ *       - cookieAuth: []
+ *     responses:
+ *       200:
+ *         description: Đã đăng xuất mọi thiết bị
+ *       401:
+ *         description: Chưa đăng nhập
+ */
+router.post("/logout-all", requireAuth, authController.logoutAll);
 
 module.exports = router;

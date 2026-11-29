@@ -6,7 +6,7 @@ const SHOW_COLUMNS = `
   s.id, s.studio_user_id, s.invite_code,
   to_char(s.shoot_date, 'YYYY-MM-DD') AS shoot_date,
   s.shoot_end_time, s.shoot_end_time + interval '24 hours' AS deadline_at,
-  s.class_name, s.school_name, s.status, s.created_at
+  s.class_name, s.school_name, s.status, s.created_at, s.raw_zip_name_template
 `;
 
 // Thống kê của cả lớp. "File gốc" (photo/video) và "ảnh đã hậu kỳ" (retouch) tách riêng —
@@ -53,17 +53,34 @@ function submissionColumns(alias) {
   ].map((column) => `${alias}.${column}`).join(", ");
 }
 
-async function createShow({ studioUserId, inviteCode, shootDate, shootEndTime, className, schoolName }) {
+async function createShow({
+  studioUserId, inviteCode, shootDate, shootEndTime, className, schoolName, rawZipNameTemplate,
+}) {
   const result = await pool.query(
     `WITH s AS (
-       INSERT INTO studio_shows (studio_user_id, invite_code, shoot_date, shoot_end_time, class_name, school_name)
-       VALUES ($1, $2, $3, $4, $5, $6)
+       INSERT INTO studio_shows (studio_user_id, invite_code, shoot_date, shoot_end_time, class_name, school_name,
+                                 raw_zip_name_template)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING *
      )
      SELECT ${SHOW_COLUMNS} FROM s`,
-    [studioUserId, inviteCode, shootDate, shootEndTime, className, schoolName]
+    [studioUserId, inviteCode, shootDate, shootEndTime, className, schoolName, rawZipNameTemplate ?? null]
   );
   return result.rows[0];
+}
+
+/** Cài đặt bàn giao của show — chỉ chủ Studio. Trả về null nếu không phải show của họ. */
+async function updateShowSettings(showId, studioUserId, { rawZipNameTemplate }) {
+  const result = await pool.query(
+    `WITH s AS (
+       UPDATE studio_shows SET raw_zip_name_template = $3
+       WHERE id = $1 AND studio_user_id = $2
+       RETURNING *
+     )
+     SELECT ${SHOW_COLUMNS} FROM s`,
+    [showId, studioUserId, rawZipNameTemplate]
+  );
+  return result.rows[0] ?? null;
 }
 
 /** Mọi show user là chủ Studio hoặc đã tham gia (thợ / editor), kèm thống kê cả lớp. */
@@ -300,6 +317,7 @@ async function reviewSubmission(submissionId, { status, studioNote }) {
 
 module.exports = {
   createShow,
+  updateShowSettings,
   listShowsForUser,
   findShowForUser,
   findShowByInviteCode,

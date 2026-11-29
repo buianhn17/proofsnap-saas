@@ -3,13 +3,15 @@
 // chưa triển khai window.showDirectoryPicker(). Xem FILE_SYSTEM_ACCESS_UNSUPPORTED_MESSAGE.
 
 import { pairLocalPhotoFiles, type PairLocalPhotosResult } from "./photoPairing";
+import { getExtension, JPG_EXTENSIONS, RAW_EXTENSIONS } from "./photoFormats";
 import type { LocalPhotoFile, LocalPhotoKind } from "./localPhotoFile";
 
 export type { LocalPhotoFile, LocalPhotoKind };
 
 export interface LocalFolderScanResult {
   folderName: string;
-  /** Ảnh RAW + JPG tìm thấy, đã lọc theo phần mở rộng. */
+  /** Ảnh RAW + JPG tìm thấy, đã lọc theo phần mở rộng. Trong đó có thể có RAW không kèm
+   * JPG (RAW-only) — xem buildImportItems() ở photoPairing.ts. */
   files: LocalPhotoFile[];
   /** Số file bị bỏ qua vì không phải RAW/JPG (ví dụ .xmp, .mov, .db...). */
   skippedCount: number;
@@ -19,38 +21,16 @@ export interface LocalFolderScanResult {
   rootHandle: FileSystemDirectoryHandle;
 }
 
-// Phần mở rộng RAW phổ biến theo hãng máy ảnh.
-export const RAW_EXTENSIONS = new Set([
-  "cr2", // Canon
-  "cr3", // Canon
-  "crw", // Canon (cũ)
-  "nef", // Nikon
-  "nrw", // Nikon
-  "arw", // Sony
-  "srf", // Sony
-  "sr2", // Sony
-  "raf", // Fujifilm
-  "rw2", // Panasonic
-  "orf", // Olympus
-  "pef", // Pentax
-  "dng", // Adobe / nhiều hãng
-  "3fr", // Hasselblad
-  "iiq", // Phase One
-  "mos", // Leaf
-  "kdc", // Kodak
-  "dcr", // Kodak
-  "mrw", // Minolta
-  "x3f", // Sigma
-  "raw", // Panasonic/Leica (generic)
-  "srw", // Samsung
-]);
+export {
+  RAW_EXTENSIONS,
+  JPG_EXTENSIONS,
+  ACCEPTED_EXTENSIONS,
+  getExtension,
+} from "./photoFormats";
 
-export const JPG_EXTENSIONS = new Set(["jpg", "jpeg"]);
-
-export const ACCEPTED_EXTENSIONS = new Set([
-  ...RAW_EXTENSIONS,
-  ...JPG_EXTENSIONS,
-]);
+/** Thư mục "ảnh bị loại" do LensProof tạo trong thư mục gốc (localFileActions.ts) — không quét
+ * vào lượt Cull/upload, để ảnh đã loại không bị nạp lại như ảnh mới. */
+export const QUARANTINE_FOLDER_NAME = "_LensProof_Loai";
 
 export const FILE_SYSTEM_ACCESS_UNSUPPORTED_MESSAGE =
   "Trình duyệt này không hỗ trợ chọn thư mục trực tiếp (File System Access API). " +
@@ -63,12 +43,6 @@ export function isFileSystemAccessSupported(): boolean {
     typeof window !== "undefined" &&
     typeof window.showDirectoryPicker === "function"
   );
-}
-
-export function getExtension(fileName: string): string {
-  const dotIndex = fileName.lastIndexOf(".");
-  if (dotIndex === -1 || dotIndex === fileName.length - 1) return "";
-  return fileName.slice(dotIndex + 1).toLowerCase();
 }
 
 function classifyExtension(extension: string): LocalPhotoKind | null {
@@ -91,6 +65,9 @@ async function walkDirectory(
     }
 
     const path = parentPath ? `${parentPath}/${name}` : name;
+
+    // Ảnh đã chuyển vào thư mục "bị loại" chỉ xuất hiện lại khi PTG khôi phục.
+    if (handle.kind === "directory" && !parentPath && name === QUARANTINE_FOLDER_NAME) continue;
 
     if (handle.kind === "directory") {
       await walkDirectory(handle as FileSystemDirectoryHandle, path, files, skipped);
@@ -136,6 +113,14 @@ export async function pickLocalPhotoFolder(): Promise<LocalFolderScanResult | nu
     throw err;
   }
 
+  return scanLocalPhotoFolder(directoryHandle);
+}
+
+/** Quét lại 1 thư mục đã có handle (ví dụ handle lưu trong phiên culling — Sprint 2) mà
+ * không mở hộp thoại chọn thư mục. Tầng gọi tự xin quyền đọc trước (requestPermission). */
+export async function scanLocalPhotoFolder(
+  directoryHandle: FileSystemDirectoryHandle
+): Promise<LocalFolderScanResult> {
   const files: LocalPhotoFile[] = [];
   const skipped = { count: 0 };
   await walkDirectory(directoryHandle, "", files, skipped);

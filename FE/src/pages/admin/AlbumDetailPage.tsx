@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -23,6 +24,15 @@ import PhotoUploadPanel, {
 } from "../../components/PhotoUploadPanel";
 import LocalFolderPicker from "../../components/LocalFolderPicker";
 import SwitchField from "../../components/SwitchField";
+import AlbumSharingPanel from "../../components/AlbumSharingPanel";
+import {
+  STORAGE_POLICIES,
+  policyStoresJpg,
+  policyStoresRaw,
+  storagePolicyLabel,
+  type StoragePolicy,
+} from "../../lib/storagePolicy";
+import AlbumCameraSync from "../../components/AlbumCameraSync";
 import { UsersIcon } from "../../components/Icons";
 
 // Cùng thứ tự với BE (photoModel.js ALBUM_PHOTO_ORDER): theo giờ chụp, ảnh không có giờ chụp
@@ -113,6 +123,7 @@ export default function AlbumDetailPage() {
   const [editStatus, setEditStatus] = useState<"active" | "archived">("active");
   const [editIsLocked, setEditIsLocked] = useState(false);
   const [editDownloadZipUnlocked, setEditDownloadZipUnlocked] = useState(false);
+  const [editStoragePolicy, setEditStoragePolicy] = useState<StoragePolicy>("preview_only");
 
   const [copied, setCopied] = useState(false);
   const [coverSavingId, setCoverSavingId] = useState<string | null>(null);
@@ -130,7 +141,7 @@ export default function AlbumDetailPage() {
       );
   }, [albumId]);
 
-  useEffect(() => {
+  const loadPhotos = useCallback(() => {
     if (!albumId) return;
     api
       .get<{ photos: Photo[] }>(`/api/albums/${albumId}/photos`)
@@ -138,11 +149,16 @@ export default function AlbumDetailPage() {
       .catch(() => {});
   }, [albumId]);
 
+  useEffect(loadPhotos, [loadPhotos]);
+
   const filteredPhotos = useMemo(() => {
     const term = search.trim().toLowerCase();
     if (!term) return photos;
+    // Tìm theo tên gốc, tên lưu trữ ("IMG_0001 (2)") hoặc tên file gốc đầy đủ (IMG_0001.CR3).
     return photos.filter((photo) =>
-      photo.original_base_filename.toLowerCase().includes(term)
+      [photo.original_base_filename, photo.stored_base_filename, photo.original_filename].some((name) =>
+        name?.toLowerCase().includes(term)
+      )
     );
   }, [photos, search]);
 
@@ -190,6 +206,7 @@ export default function AlbumDetailPage() {
     setEditStatus(album.status);
     setEditIsLocked(album.is_locked);
     setEditDownloadZipUnlocked(album.download_zip_unlocked);
+    setEditStoragePolicy(album.storage_policy ?? "preview_only");
     setSaveError(null);
     setIsEditing(true);
   }
@@ -225,6 +242,7 @@ export default function AlbumDetailPage() {
         status: editStatus,
         is_locked: editIsLocked,
         download_zip_unlocked: editDownloadZipUnlocked,
+        storage_policy: editStoragePolicy,
       };
       if (editPinEnabled && editPin) {
         body.pin = editPin;
@@ -316,6 +334,7 @@ export default function AlbumDetailPage() {
           COMPRESSION_PRESETS.find((p) => p.id === album.compression_preset_id) ??
           COMPRESSION_PRESETS[1]
         }
+        storagePolicy={album.storage_policy}
         onUploaded={handleUploaded}
         initialItems={keptUploadItems}
       />
@@ -373,59 +392,137 @@ export default function AlbumDetailPage() {
             )}
           </div>
           <p className="mt-1 text-pretty text-sm text-zinc-400">
-            {photos.length} ảnh trong album • Preset: {getPresetLabel(album.compression_preset_id)} • Hạn chót: {formatDateTime(album.selection_deadline)}
+            {photos.length} ảnh trong album • Preset: {getPresetLabel(album.compression_preset_id)} • Lưu trữ: {storagePolicyLabel(album.storage_policy)} • Hạn chót: {formatDateTime(album.selection_deadline)}
           </p>
         </div>
 
-        {/* Primary Action Buttons */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <Link
-            to={`/admin/albums/${album.id}/annotations`}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
-          >
-            <svg className="h-4 w-4 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M12 20h9" />
-              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-            </svg>
-            <span>Yêu cầu chỉnh sửa</span>
-          </Link>
-
-          <Link
-            to={`/admin/clients?album_id=${album.id}`}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
-          >
-            <UsersIcon size={16} className="text-emerald-400" />
-            <span>Khách hàng</span>
-          </Link>
-
-          <button
-            type="button"
-            onClick={startEditing}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
-          >
-            <svg className="h-4 w-4 text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-            </svg>
-            <span>Cấu hình album</span>
-          </button>
-
-          {canUpload && (
-            <button
-              type="button"
-              onClick={() => uploadPanelRef.current?.openFileDialog()}
-              className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-indigo-500 to-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:from-indigo-400 hover:to-indigo-500 hover:-translate-y-0.5 active:translate-y-0"
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {canUpload && (
+              <button
+                type="button"
+                onClick={() => uploadPanelRef.current?.openFileDialog()}
+                className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-gradient-to-r from-indigo-500 to-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:from-indigo-400 hover:to-indigo-500 hover:-translate-y-0.5 active:translate-y-0"
+              >
+                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+                <span>Tải ảnh lên</span>
+              </button>
+            )}
+            <Link
+              to={`/admin/albums/${album.id}/cull`}
+              className="inline-flex min-h-11 items-center rounded-xl border border-indigo-400/40 px-4 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/15"
             >
-              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="17 8 12 3 7 8" />
-                <line x1="12" y1="3" x2="12" y2="15" />
-              </svg>
-              <span>Tải ảnh lên</span>
-            </button>
-          )}
+              Mở công cụ Cull
+            </Link>
+          </div>
+          <details className="rounded-xl border border-white/10 bg-zinc-900/60 px-3">
+            <summary className="min-h-11 cursor-pointer content-center text-sm font-medium text-zinc-200">
+              Thao tác khác
+            </summary>
+            <div className="flex flex-wrap items-center gap-2 pb-3">
+              <Link
+                to={`/admin/albums/${album.id}/annotations`}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
+              >
+                <svg className="h-4 w-4 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+                </svg>
+                <span>Yêu cầu chỉnh sửa</span>
+              </Link>
+
+              <Link
+                to={`/admin/albums/${album.id}/post`}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
+              >
+                <span className="text-fuchsia-400" aria-hidden="true">✦</span>
+                <span>Hậu kỳ</span>
+              </Link>
+
+              <Link
+                to={`/admin/clients?album_id=${album.id}`}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
+              >
+                <UsersIcon size={16} className="text-emerald-400" />
+                <span>Khách hàng</span>
+              </Link>
+
+              <button
+                type="button"
+                onClick={startEditing}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
+              >
+                <svg className="h-4 w-4 text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                </svg>
+                <span>Cấu hình album</span>
+              </button>
+
+              {/* Sprint 3 — tải ZIP album (streaming) theo loại file đã lưu. */}
+              {photos.length > 0 && (
+                <div className="relative">
+                  <select
+                    aria-label="Tải ZIP album"
+                    value=""
+                    onChange={(e) => {
+                      const kind = e.target.value;
+                      e.target.value = "";
+                      if (!kind) return;
+                      window.location.href = `${import.meta.env.VITE_API_BASE_URL ?? ""}/api/albums/${album.id}/photos/download-zip?kind=${kind}`;
+                    }}
+                    className="min-h-11 appearance-none rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 sm:min-h-0"
+                  >
+                    <option value="" className="bg-zinc-900">Tải ZIP…</option>
+                    <option value="preview" className="bg-zinc-900">Preview (JPG đã nén)</option>
+                    {policyStoresJpg(album.storage_policy) && <option value="jpg" className="bg-zinc-900">JPG gốc</option>}
+                    {policyStoresRaw(album.storage_policy) && <option value="raw" className="bg-zinc-900">RAW</option>}
+                  </select>
+                </div>
+              )}
+
+              {canUpload && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => uploadPanelRef.current?.importFromDrive()}
+                    title="Chọn ảnh có sẵn trên Google Drive của bạn"
+                    className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
+                  >
+                    <span className="text-sky-400">▲</span>
+                    <span>Import từ Drive</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => uploadPanelRef.current?.openZipDialog()}
+                    title="Chọn file .zip chứa ảnh — giải nén ngay trên máy rồi tải từng ảnh lên"
+                    className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
+                  >
+                    <span className="text-amber-400">⧉</span>
+                    <span>Tải ảnh từ ZIP</span>
+                  </button>
+                </>
+              )}
+
+            </div>
+          </details>
         </div>
       </div>
+
+      <AlbumCameraSync albumId={album.id} photoCount={photos.length} onOffsetsChanged={loadPhotos} />
+
+      <details className="rounded-2xl border border-white/10 bg-zinc-900/50 px-3">
+        <summary className="min-h-11 cursor-pointer content-center px-1 text-sm font-semibold text-zinc-100">
+          Chia sẻ & quyền của khách
+        </summary>
+        <div className="pb-3">
+          <AlbumSharingPanel key={album.id} album={album} onAlbumChange={setAlbum} />
+        </div>
+      </details>
 
       {/* Filter and Search Bar */}
       <div className="flex flex-col gap-3 rounded-2xl border border-white/10 bg-zinc-900/50 p-3 backdrop-blur-xl sm:flex-row sm:items-center sm:justify-between">
@@ -630,26 +727,13 @@ export default function AlbumDetailPage() {
                 </svg>
               </div>
               <div>
-                <h3 className="text-sm font-bold text-white">Lọc ảnh thông minh AI (Culling)</h3>
-                <p className="text-xs text-zinc-400">Phát hiện mắt nhắm, nét mờ, gom chụp liên tiếp trước khi upload</p>
+                <h3 className="text-sm font-bold text-white">Kiểm tra thư mục ảnh</h3>
+                <p className="text-xs text-zinc-400">Xem số lượng RAW, JPG và ảnh chưa ghép cặp</p>
               </div>
             </div>
-            <p className="mt-4 text-xs text-zinc-400 leading-relaxed">
-              Duyệt qua hàng nghìn bức ảnh RAW/JPG trên máy tính với tốc độ siêu nhanh thông qua Web Worker, gắn cờ giữ/loại và chỉ upload những bức ảnh đẹp nhất.
-            </p>
           </div>
 
           <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-white/5 pt-4">
-            <Link
-              to={`/admin/albums/${album.id}/cull`}
-              className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-indigo-500 to-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-md shadow-indigo-500/20 hover:from-indigo-400 hover:to-indigo-500"
-            >
-              <span>Mở công cụ Culling AI</span>
-              <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <line x1="5" y1="12" x2="19" y2="12" />
-                <polyline points="12 5 19 12 12 19" />
-              </svg>
-            </Link>
             <LocalFolderPicker />
           </div>
         </div>
@@ -868,6 +952,27 @@ export default function AlbumDetailPage() {
                     <option value="active" className="bg-zinc-900 text-white">Đang hoạt động</option>
                     <option value="archived" className="bg-zinc-900 text-white">Đã lưu trữ</option>
                   </select>
+                </div>
+
+                {/* Sprint 3 — chính sách lưu trữ */}
+                <div className="flex flex-col gap-1.5 sm:col-span-2">
+                  <label htmlFor="edit-storage" className="text-sm font-medium text-zinc-300">
+                    Lưu trữ trên Google Drive
+                  </label>
+                  <select id="edit-storage" name="storage_policy"
+                    value={editStoragePolicy}
+                    onChange={(e) => setEditStoragePolicy(e.target.value as StoragePolicy)}
+                    className={`${modalInputClass} appearance-none`}
+                  >
+                    {STORAGE_POLICIES.map((policy) => (
+                      <option key={policy.id} value={policy.id} className="bg-zinc-900 text-white">
+                        {policy.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-zinc-500">
+                    {STORAGE_POLICIES.find((p) => p.id === editStoragePolicy)?.description} Chỉ áp dụng cho ảnh tải lên từ giờ.
+                  </p>
                 </div>
 
                 <SwitchField

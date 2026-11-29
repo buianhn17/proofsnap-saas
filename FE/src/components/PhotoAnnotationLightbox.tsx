@@ -1,3 +1,4 @@
+import { useClientDialog } from "../lib/useClientDialog";
 // Bước 2.2 — modal xem ảnh full-size + vẽ ghi chú khoanh vùng lên ảnh. Khách chọn 1 trong 3
 // công cụ (bút vẽ tự do / khoanh tròn / khoanh chữ nhật) hoặc ghim 1 điểm, nhập ghi chú, lưu
 // lại. Cả 3 công cụ vẽ hình đều quy về CÙNG 1 field `path_pct` sẵn có (đa giác toạ độ %) —
@@ -27,8 +28,6 @@ import {
   XIcon,
 } from "./Icons";
 import { useClientAlbum, useIsAlbumExpired } from "../contexts/clientAlbum";
-import { useEscapeKey } from "../lib/useEscapeKey";
-import { useFocusTrap } from "../lib/useFocusTrap";
 import { hasFinePointer } from "../lib/pointer";
 
 export interface AnnotationPoint {
@@ -65,6 +64,8 @@ interface PhotoAnnotationLightboxProps {
   selectionSummary?: { selectedCount: number; maxSelectable: number | null };
   /** Khách đã gửi lựa chọn (mục 5.2): chỉ xem, không thả tim/ghi chú tới khi mở lại. */
   readOnly?: boolean;
+  /** Sprint 4 — album/link mời không cho khách ghi chú chỉnh sửa (vẫn thả tim được). */
+  commentsDisabled?: boolean;
 }
 
 /** Kích thước vùng chứa ảnh, để ảnh co vừa khung (cả khi bottom sheet mở/đóng trên mobile). */
@@ -162,7 +163,37 @@ const TOOLS: { key: DrawTool; label: string; icon: React.ReactNode }[] = [
   },
 ];
 
-export default function PhotoAnnotationLightbox({
+interface AnnotationDraft {
+  pendingStroke: AnnotationPoint[] | null;
+  pendingPoint: AnnotationPoint | null;
+  noteText: string;
+}
+
+const EMPTY_DRAFT: AnnotationDraft = { pendingStroke: null, pendingPoint: null, noteText: "" };
+
+export default function PhotoAnnotationLightbox(props: PhotoAnnotationLightboxProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const [drafts, setDrafts] = useState<Record<string, AnnotationDraft>>({});
+  const draftKey = `${props.albumId}/${props.photoId}`;
+  function updateDraft(patch: Partial<AnnotationDraft>) {
+    setDrafts((previous) => ({
+      ...previous,
+      [draftKey]: { ...(previous[draftKey] ?? EMPTY_DRAFT), ...patch },
+    }));
+  }
+  useClientDialog(dialogRef, closeButtonRef, props.onClose);
+  useEffect(() => {
+    if (!dialogRef.current?.contains(document.activeElement)) closeButtonRef.current?.focus();
+  }, [props.albumId, props.photoId]);
+  return (
+    <PhotoAnnotationContent key={draftKey} {...props}
+      dialogRef={dialogRef} closeButtonRef={closeButtonRef}
+      draft={drafts[draftKey] ?? EMPTY_DRAFT} updateDraft={updateDraft} />
+  );
+}
+
+function PhotoAnnotationContent({
   albumId,
   photoId,
   photoName,
@@ -175,8 +206,17 @@ export default function PhotoAnnotationLightbox({
   onToggleSelect,
   selectionSummary,
   readOnly = false,
-}: PhotoAnnotationLightboxProps) {
-  useEscapeKey(onClose);
+  commentsDisabled = false,
+  dialogRef,
+  closeButtonRef,
+  draft: { pendingStroke, pendingPoint, noteText },
+  updateDraft,
+}: PhotoAnnotationLightboxProps & {
+  draft: AnnotationDraft;
+  updateDraft: (patch: Partial<AnnotationDraft>) => void;
+  dialogRef: React.RefObject<HTMLDivElement | null>;
+  closeButtonRef: React.RefObject<HTMLButtonElement | null>;
+}) {
   const { album } = useClientAlbum();
   const expired = useIsAlbumExpired();
 
@@ -186,44 +226,53 @@ export default function PhotoAnnotationLightbox({
   const [isPinMode, setIsPinMode] = useState(false);
   const [dragStart, setDragStart] = useState<AnnotationPoint | null>(null);
   const [currentStroke, setCurrentStroke] = useState<AnnotationPoint[] | null>(null);
-  const [pendingStroke, setPendingStroke] = useState<AnnotationPoint[] | null>(null);
-  const [pendingPoint, setPendingPoint] = useState<AnnotationPoint | null>(null);
-  const [noteText, setNoteText] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isPointerDown = useRef(false);
   // Mobile (< md): khung ghi chú là bottom sheet thu gọn được; desktop luôn là sidebar.
+  const [zoom, setZoom] = useState(1);
   const [isSheetOpen, setIsSheetOpen] = useState(false);
   const [setStageNode, stageSize] = useElementSize<HTMLDivElement>();
-  const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef);
+  // Sprint 4 — vuốt trái/phải trên điện thoại để chuyển ảnh (tắt khi đang vẽ/ghim ghi chú).
+  const swipeStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  function handleSwipeStart(e: React.TouchEvent) {
+    if (zoom > 1 || isDrawMode || isPinMode || e.touches.length !== 1) {
+      swipeStartRef.current = null;
+      return;
+    }
+    swipeStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
+  }
+  function handleSwipeEnd(e: React.TouchEvent) {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || !onNavigate || currentIndex === undefined || totalCount === undefined) return;
+    const touch = e.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    // Vuốt ngang rõ ràng, đủ dài, đủ nhanh — không bắt nhầm cử chỉ cuộn dọc bottom sheet.
+    if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5 || Date.now() - start.t > 600) return;
+    const direction = dx < 0 ? 1 : -1;
+    const target = currentIndex + direction;
+    if (target >= 0 && target < totalCount) onNavigate(direction);
+  }
   const [finePointer] = useState(hasFinePointer);
   const sheetId = useId();
   const titleId = useId();
 
-  // Mở lightbox: đưa focus vào nút Đóng (bàn phím/screen reader bắt đầu trong dialog), trả
-  // focus về phần tử đã mở khi đóng.
   useEffect(() => {
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    closeButtonRef.current?.focus();
-    const { overflow } = document.body.style;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = overflow;
-      previouslyFocused?.focus?.();
-    };
-  }, []);
-
-  useEffect(() => {
-    api
-      .get<{ annotations: AnnotationDto[] }>(
-        `/api/public/albums/${albumId}/photos/${photoId}/annotations`
-      )
-      .then(({ data }) => setAnnotations(data.annotations))
-      .catch(() => {
-        // Không chặn xem ảnh nếu riêng việc tải ghi chú cũ lỗi.
-      });
+    const controller = new AbortController();
+    api.get<{ annotations: AnnotationDto[] }>(
+      `/api/public/albums/${albumId}/photos/${photoId}/annotations`,
+      { signal: controller.signal }
+    ).then(({ data }) => {
+      if (controller.signal.aborted) return;
+      setAnnotations((saved) => [...new Map(
+        [...data.annotations, ...saved].map((annotation) => [annotation.id, annotation])
+      ).values()]);
+    }).catch(() => {
+      // Viewing the photo remains available if annotations fail to load.
+    });
+    return () => controller.abort();
   }, [albumId, photoId]);
 
   const sortedAnnotations = [...annotations].sort(
@@ -240,7 +289,7 @@ export default function PhotoAnnotationLightbox({
   function handlePointerDown(e: ReactPointerEvent<SVGSVGElement>) {
     const point = pointFromEvent(e);
     if (isPinMode) {
-      setPendingPoint(point);
+      updateDraft({ pendingPoint: point, pendingStroke: null });
       setIsPinMode(false);
       setIsSheetOpen(true);
       return;
@@ -271,25 +320,24 @@ export default function PhotoAnnotationLightbox({
   function handlePointerUp() {
     if (!isDrawMode || !isPointerDown.current) return;
     isPointerDown.current = false;
-    setCurrentStroke((prev) => {
-      if (prev && prev.length > 1) {
-        setPendingStroke(tool === "pen" ? downsample(prev, MAX_PATH_POINTS) : prev);
-        setIsSheetOpen(true);
-      }
-      return null;
-    });
+    if (currentStroke && currentStroke.length > 1) {
+      updateDraft({
+        pendingStroke: tool === "pen" ? downsample(currentStroke, MAX_PATH_POINTS) : currentStroke,
+        pendingPoint: null,
+      });
+      setIsSheetOpen(true);
+    }
+    setCurrentStroke(null);
     setDragStart(null);
     setIsDrawMode(false);
   }
 
   function cancelPending() {
-    setPendingStroke(null);
-    setPendingPoint(null);
-    setNoteText("");
+    updateDraft(EMPTY_DRAFT);
   }
 
   async function saveAnnotation(overridePoint?: AnnotationPoint) {
-    if (noteText.trim().length === 0) return;
+    if (drawDisabled || isSaving || noteText.trim().length === 0) return;
     if (!pendingStroke && !pendingPoint && !overridePoint) return;
     setIsSaving(true);
     setError(null);
@@ -319,7 +367,7 @@ export default function PhotoAnnotationLightbox({
     }
   }
 
-  const drawDisabled = expired || album?.is_locked === true || readOnly;
+  const drawDisabled = expired || album?.is_locked === true || readOnly || commentsDisabled;
   const hasPending = pendingStroke !== null || pendingPoint !== null;
   const strokeToPoints = (points: AnnotationPoint[]) =>
     points.map((p) => `${p.x},${p.y}`).join(" ");
@@ -449,8 +497,13 @@ export default function PhotoAnnotationLightbox({
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         {/* Sân khấu ảnh — mobile: chiếm phần còn lại, tối thiểu 60% chiều cao màn hình. */}
         <div className="relative flex min-h-[60dvh] flex-1 flex-col md:min-h-0">
-          <div ref={setStageNode} className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
-            <div className="relative inline-block">
+          <div
+            ref={setStageNode}
+            onTouchStart={handleSwipeStart}
+            onTouchEnd={handleSwipeEnd}
+            className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden"
+          >
+            <div className="relative inline-block" style={{ transform: `scale(${zoom})` }}>
               <img
                 src={`${import.meta.env.VITE_API_BASE_URL}/api/public/albums/${albumId}/photos/${photoId}/view?size=preview`}
                 alt={photoName}
@@ -507,6 +560,14 @@ export default function PhotoAnnotationLightbox({
                 )}
               </div>
             </div>
+          </div>
+
+          <div role="group" aria-label="Thu phóng ảnh" className="flex shrink-0 items-center justify-center gap-2">
+            <button type="button" aria-label="Thu nhỏ ảnh" aria-disabled={zoom === 1}
+              className={`${iconButton} aria-disabled:opacity-30`} onClick={() => setZoom((value) => Math.max(1, value - 0.5))}>−</button>
+            <span className="text-sm tabular-nums text-zinc-300" aria-live="polite">{Math.round(zoom * 100)}%</span>
+            <button type="button" aria-label="Phóng to ảnh" aria-disabled={zoom === 3}
+              className={`${iconButton} aria-disabled:opacity-30`} onClick={() => setZoom((value) => Math.min(3, value + 0.5))}>+</button>
           </div>
 
           {/* Thanh công cụ vẽ: nằm trong luồng bố cục (không absolute) để không bao giờ đè lên
@@ -651,7 +712,7 @@ export default function PhotoAnnotationLightbox({
               <textarea
                 id={`${sheetId}-note`}
                 value={noteText}
-                onChange={(e) => setNoteText(e.target.value)}
+                onChange={(e) => updateDraft({ noteText: e.target.value })}
                 rows={2}
                 maxLength={2000}
                 autoFocus={hasPending && finePointer}

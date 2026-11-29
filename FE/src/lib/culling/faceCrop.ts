@@ -5,6 +5,9 @@
 // lượng cao hơn nhiều so với crop từ bản đã giảm kích thước dùng để phát hiện mắt.
 
 import type { NormalizedFaceBox } from "./types";
+import { isRawFileName } from "../photoFormats";
+import { decodeRawImage, orientBitmap } from "../raw/decodeImage";
+import { readPhotoMetadata } from "./exifMetadata";
 
 const DEFAULT_MAX_OUTPUT_PX = 480;
 
@@ -14,7 +17,16 @@ export async function cropFaceFromFile(
   box: NormalizedFaceBox,
   maxOutputPx: number = DEFAULT_MAX_OUTPUT_PX
 ): Promise<string> {
-  const bitmap = await createImageBitmap(file);
+  // Ảnh RAW-only: preview nhúng lớn nhất đã xoay đúng chiều (cùng khung hình lúc dò mặt) —
+  // không giải mã RAW chỉ để xem cận mặt.
+  const bitmap = isRawFileName(file.name)
+    ? orientBitmap(
+        await decodeRawImage(file, await readPhotoMetadata(file), {
+          minLongEdgePx: Number.MAX_SAFE_INTEGER,
+          allowLibRaw: false,
+        })
+      )
+    : await createImageBitmap(file);
   try {
     const srcX = Math.round(box.x * bitmap.width);
     const srcY = Math.round(box.y * bitmap.height);

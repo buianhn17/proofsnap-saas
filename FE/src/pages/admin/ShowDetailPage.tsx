@@ -30,8 +30,10 @@ import {
   MemberBadge,
   SubmissionStatusBadge,
 } from "../../components/studio/StudioBits";
+import { DEFAULT_RAW_ZIP_NAME_TEMPLATE, RAW_ZIP_NAME_TOKENS, fileSafeDate, renderRawZipName } from "../../lib/rawZipName";
 import {
   AlertTriangleIcon,
+  ArchiveIcon,
   ArrowLeftIcon,
   CameraIcon,
   CheckIcon,
@@ -193,6 +195,8 @@ export default function ShowDetailPage() {
 
       <CrewSection members={members} isStudio={isStudio} />
 
+      {isStudio && <RawZipNameSettings show={show} onSaved={applyChanged} />}
+
       {actionError && (
         <p role="alert" className="rounded-xl border border-rose-500/20 bg-rose-950/40 p-3 text-sm text-rose-300">{actionError}</p>
       )}
@@ -244,6 +248,113 @@ function memberBadges(member: ShowMember): ("photo" | "video" | "editor" | "crew
   if (member.role_type === "editor") return ["editor"];
   const kinds = member.crew_types.filter((t): t is "photo" | "video" => t === "photo" || t === "video");
   return kinds.length > 0 ? kinds : ["crew"];
+}
+
+// Studio cấu hình tên file .zip RAW mà trình duyệt của thợ tự đặt khi đóng gói sau bước lọc.
+function RawZipNameSettings({ show, onSaved }: { show: StudioShow; onSaved: () => void }) {
+  const inputId = useId();
+  const saved = show.raw_zip_name_template ?? "";
+  const fallback = show.raw_zip_name_template_default ?? DEFAULT_RAW_ZIP_NAME_TEMPLATE;
+  const [value, setValue] = useState(saved);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const preview = renderRawZipName(value || fallback, {
+    ngay: fileSafeDate(show.shoot_date),
+    tho: "Nguyễn Văn A",
+    vai_tro: "Lead",
+    so_file: 850,
+    lop: show.class_name,
+    truong: show.school_name,
+    ma_show: show.invite_code,
+  });
+  const dirty = value.trim() !== saved.trim();
+
+  function insertToken(token: string) {
+    setValue((v) => (v.trim() ? `${v.replace(/\s+$/, "")} {${token}}` : `{${token}}`));
+    setNotice(null);
+  }
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.patch(`/api/studio/shows/${show.id}/settings`, { raw_zip_name_template: value.trim() || null });
+      setNotice("Đã lưu. Thợ nộp từ giờ sẽ dùng tên mới.");
+      onSaved();
+    } catch (err) {
+      setError(getErrorMessage(err, "Không lưu được mẫu tên, thử lại."));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section aria-labelledby="zip-name-heading" className="rounded-2xl border border-white/10 bg-zinc-900/50 p-5">
+      <h2 id="zip-name-heading" className="flex items-center gap-2 text-sm font-semibold text-white">
+        <ArchiveIcon size={16} className="text-indigo-300" /> Tên file nén RAW khi thợ bàn giao
+      </h2>
+      <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+        Sau khi lọc ảnh, LensProof tự đóng gói RAW của thợ thành 1 file .zip (JPG để nguyên folder). Bấm vào biến để chèn; để trống
+        thì dùng mẫu mặc định.
+      </p>
+      <form onSubmit={save} className="mt-4 flex flex-col gap-3">
+        <label htmlFor={inputId} className="text-xs font-medium text-zinc-300">Mẫu tên</label>
+        <input
+          id={inputId}
+          value={value}
+          onChange={(e) => {
+            setValue(e.target.value);
+            setNotice(null);
+          }}
+          placeholder={fallback}
+          maxLength={160}
+          spellCheck={false}
+          autoComplete="off"
+          className="w-full rounded-xl border border-white/10 bg-zinc-950/70 px-3.5 py-2.5 font-mono text-sm text-white placeholder:text-zinc-600 focus-visible:border-indigo-500 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500"
+        />
+        <div className="flex flex-wrap gap-1.5" aria-label="Biến dùng được">
+          {RAW_ZIP_NAME_TOKENS.map((t) => (
+            <button
+              key={t.token}
+              type="button"
+              onClick={() => insertToken(t.token)}
+              className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-zinc-300 transition hover:border-indigo-400/50 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              title={`Ví dụ: ${t.example}`}
+            >
+              <span className="font-mono text-indigo-300">{`{${t.token}}`}</span> {t.label}
+            </button>
+          ))}
+        </div>
+        <p className="text-xs text-zinc-400">
+          Xem trước: <span className="break-all font-mono text-zinc-100">{preview}</span>
+        </p>
+        {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
+        {notice && <p role="status" className="text-xs text-emerald-300">{notice}</p>}
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="submit"
+            disabled={saving || !dirty}
+            className="rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+          >
+            {saving ? "Đang lưu…" : "Lưu mẫu tên"}
+          </button>
+          {saved && (
+            <button
+              type="button"
+              onClick={() => setValue("")}
+              className="rounded-xl border border-white/10 px-4 py-2 text-sm text-zinc-300 transition hover:bg-white/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+            >
+              Dùng mẫu mặc định
+            </button>
+          )}
+        </div>
+      </form>
+    </section>
+  );
 }
 
 function CrewSection({ members, isStudio }: { members: ShowMember[]; isStudio: boolean }) {

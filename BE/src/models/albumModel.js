@@ -4,6 +4,7 @@ const ALBUM_COLUMNS = `
   id, photographer_id, name, drive_folder_id, pin_enabled, max_selectable_photos,
   selection_deadline, is_locked, watermark_enabled, compression_preset_id,
   download_zip_unlocked, zip_drive_file_id, is_minor_album, status, cover_photo_id,
+  storage_policy, album_type, client_permissions, selection_mode, welcome_message,
   created_at, updated_at
 `;
 
@@ -42,13 +43,19 @@ async function createAlbum({
   watermarkEnabled,
   compressionPresetId,
   isMinorAlbum,
+  storagePolicy = "preview_only",
+  albumType = "proofing",
+  clientPermissions = {},
+  selectionMode = "individual",
+  welcomeMessage = null,
 }) {
   const result = await pool.query(
     `INSERT INTO albums (
       photographer_id, name, drive_folder_id, pin_enabled, pin_hash,
       max_selectable_photos, selection_deadline, watermark_enabled,
-      compression_preset_id, is_minor_album
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      compression_preset_id, is_minor_album, storage_policy, album_type,
+      client_permissions, selection_mode, welcome_message
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
     RETURNING ${ALBUM_COLUMNS}`,
     [
       photographerId,
@@ -61,6 +68,11 @@ async function createAlbum({
       watermarkEnabled,
       compressionPresetId,
       isMinorAlbum,
+      storagePolicy,
+      albumType,
+      JSON.stringify(clientPermissions),
+      selectionMode,
+      welcomeMessage,
     ]
   );
   return result.rows[0];

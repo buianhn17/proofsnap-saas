@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { api } from "../../lib/api";
 import { getErrorMessage } from "../../lib/errors";
 import { COMPRESSION_PRESETS } from "../../lib/compressionPresets";
+import { STORAGE_POLICIES, type StoragePolicy } from "../../lib/storagePolicy";
 import { PIN_PATTERN } from "../../lib/validation";
 import type { Album, PhotographerSettings } from "../../lib/types";
 import { useEscapeKey } from "../../lib/useEscapeKey";
@@ -31,6 +32,7 @@ export default function CreateAlbumPage() {
   // backend không trích embedding khuôn mặt cho mọi ảnh của album.
   const [isMinorAlbum, setIsMinorAlbum] = useState(false);
   const [compressionPresetId, setCompressionPresetId] = useState(2);
+  const [storagePolicy, setStoragePolicy] = useState<StoragePolicy>("preview_only");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   // Tạo xong thì điều hướng sang album mới — không được bị chặn bởi cảnh báo chưa lưu.
@@ -110,6 +112,7 @@ export default function CreateAlbumPage() {
         watermark_enabled: watermarkEnabled,
         compression_preset_id: compressionPresetId,
         is_minor_album: isMinorAlbum,
+        storage_policy: storagePolicy,
       });
       setCreated(true);
       // Chờ 1 lượt render để UnsavedChangesGuard nhận when=false trước khi điều hướng.
@@ -265,6 +268,29 @@ export default function CreateAlbumPage() {
                   <polyline points="6 9 12 15 18 9" />
                 </svg>
               </div>
+            </div>
+
+            {/* Sprint 3 — chính sách lưu trữ */}
+            <div className="flex flex-col gap-1.5 sm:col-span-2">
+              <label htmlFor="album-storage" className="text-sm font-medium text-zinc-300">
+                Lưu trữ trên Google Drive
+              </label>
+              <div className="relative">
+                <select id="album-storage" name="storage_policy"
+                  value={storagePolicy}
+                  onChange={(e) => setStoragePolicy(e.target.value as StoragePolicy)}
+                  className={`${inputClass} appearance-none pr-10`}
+                >
+                  {STORAGE_POLICIES.map((policy) => (
+                    <option key={policy.id} value={policy.id} className="bg-zinc-900 text-white">
+                      {policy.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <p className="text-xs text-zinc-500">
+                {STORAGE_POLICIES.find((p) => p.id === storagePolicy)?.description}
+              </p>
             </div>
 
             {/* Watermark Toggle */}

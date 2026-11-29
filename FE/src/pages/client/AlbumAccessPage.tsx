@@ -1,5 +1,6 @@
 import { useId, useState, type FormEvent } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { brandingLogoSrc, useAlbumBranding } from "../../lib/clientAccess";
 import { api } from "../../lib/api";
 import { getErrorMessage } from "../../lib/errors";
 
@@ -16,6 +17,11 @@ export default function AlbumAccessPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const id = useId();
   const errorId = `${id}-error`;
+  const branding = useAlbumBranding(albumId);
+  const logo = brandingLogoSrc(branding);
+  const [searchParams] = useSearchParams();
+  const revoked = searchParams.get("revoked") === "1";
+  const pinChanged = searchParams.get("pin_changed") === "1";
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -40,17 +46,39 @@ export default function AlbumAccessPage() {
       <div className="relative w-full max-w-sm animate-scale-in overflow-hidden rounded-3xl border border-white/10 bg-zinc-900/60 p-7 shadow-2xl shadow-black/60 backdrop-blur-xl sm:p-8">
         <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-indigo-400/40 to-transparent" />
 
-        <div className="flex size-11 items-center justify-center rounded-2xl border border-white/10 bg-zinc-950 text-indigo-300">
-          <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
-            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-          </svg>
-        </div>
+        {logo ? (
+          <img src={logo} alt={branding?.brand_name ?? ""} width={56} height={56} className="size-14 rounded-2xl object-contain" />
+        ) : (
+          <div className="flex size-11 items-center justify-center rounded-2xl border border-white/10 bg-zinc-950 text-indigo-300">
+            <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+          </div>
+        )}
 
-        <h1 className="mt-5 text-xl font-bold tracking-tight text-white">Mở album ảnh của bạn</h1>
+        <h1 className="mt-5 text-balance text-xl font-bold tracking-tight text-white">
+          {branding?.album_name ?? "Mở album ảnh của bạn"}
+        </h1>
+        {branding?.brand_name && <p className="mt-0.5 text-sm text-zinc-400">{branding.brand_name}</p>}
         <p className="mt-1 text-sm text-zinc-400">
           Nhập mã PIN nhiếp ảnh gia đã gửi để xem và chọn ảnh.
         </p>
+        {branding?.welcome_message && (
+          <p className="mt-3 whitespace-pre-line rounded-xl border border-white/10 bg-zinc-950/60 px-3.5 py-2.5 text-sm text-zinc-300">
+            {branding.welcome_message}
+          </p>
+        )}
+        {pinChanged && (
+          <p role="alert" className="mt-3 rounded-xl border border-amber-500/30 bg-amber-950/50 px-3.5 py-2.5 text-sm text-amber-200">
+            Nhiếp ảnh gia vừa đổi mã PIN của album. Vui lòng nhập mã PIN mới.
+          </p>
+        )}
+        {revoked && (
+          <p role="alert" className="mt-3 rounded-xl border border-amber-500/30 bg-amber-950/50 px-3.5 py-2.5 text-sm text-amber-200">
+            Link mời bạn dùng đã bị nhiếp ảnh gia thu hồi. Nhập mã PIN, hoặc liên hệ nhiếp ảnh gia để nhận link mới.
+          </p>
+        )}
 
         <form onSubmit={handleSubmit} className="mt-6 space-y-4" noValidate>
           <div>
@@ -120,7 +148,7 @@ export default function AlbumAccessPage() {
           <button
             type="submit"
             disabled={isSubmitting}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-500 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:bg-indigo-400 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60"
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--brand,#6366f1)] px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:bg-indigo-400 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isSubmitting && (
               <span className="size-4 animate-spin rounded-full border-2 border-white/30 border-t-white" aria-hidden="true" />

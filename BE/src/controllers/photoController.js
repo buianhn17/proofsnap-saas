@@ -5,11 +5,18 @@ const photoModel = require("../models/photoModel");
 const sceneModel = require("../models/sceneModel");
 const burstClusterModel = require("../models/burstClusterModel");
 const redis = require("../config/redis");
-const { resolveSizePreset, resizeToLongEdge } = require("../services/thumbnailService");
+const pool = require("../config/db");
+const {
+  resolveSizePreset,
+  resizeToLongEdge,
+  sourceFileIdForSize,
+} = require("../services/thumbnailService");
 const { setImageResourcePolicy } = require("../utils/imageHeaders");
 const { saveCrops, enqueueFaceIndex } = require("../services/faceIndexQueue");
 const {
   uploadJpeg,
+  uploadThumbnailJpeg,
+  renameFile,
   deleteFile,
   downloadFileStream,
   downloadFileBuffer,
@@ -77,12 +84,96 @@ async function getDisplaySize(buffer) {
 }
 
 function getBaseFilename(file, requestedName) {
-  const sourceName = requestedName || file.originalname;
-  const baseName = path.basename(sourceName, path.extname(sourceName)).trim();
-  if (!baseName || baseName.length > 255) {
+  const uploadedName = path.basename(file.originalname.replaceAll("\\", "/"));
+  const baseName = (requestedName
+    ? path.basename(String(requestedName).replaceAll("\\", "/"))
+    : path.basename(uploadedName, path.extname(uploadedName))
+  ).trim();
+  if (!baseName || baseName === "." || baseName === ".." || /[\u0000-\u001f]/.test(baseName) || baseName.length > 255) {
     throw badRequest("original_base_filename không hợp lệ");
   }
   return baseName;
+}
+
+// --- Sprint 1 – Image Engine: metadata file gốc + EXIF gửi kèm khi upload ---
+
+// Định dạng file gốc chấp nhận: JPG và RAW các hãng (khớp RAW_EXTENSIONS ở FE
+// src/lib/photoFormats.ts). File gốc không được upload — chỉ lưu thông tin để nhận diện.
+const ORIGINAL_FORMATS = new Set([
+  "jpg", "jpeg", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "rw2", "orf",
+  "pef", "dng", "3fr", "iiq", "mos", "kdc", "dcr", "mrw", "x3f", "raw", "srw",
+]);
+const SOURCE_KINDS = new Set(["jpeg", "raw_preview", "raw_decoded"]);
+const CHECKSUM_PATTERN = /^[0-9a-f]{64}$/;
+// Lệch giờ giữa các máy ảnh thực tế chỉ vài phút tới vài giờ (quên chỉnh giờ, sai múi giờ) —
+// chặn ở 7 ngày để bắt lỗi nhập nhầm đơn vị.
+const MAX_CAMERA_OFFSET_SECONDS = 7 * 24 * 60 * 60;
+const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024;
+
+function hasJpegSignature(buffer) {
+  return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+}
+
+function parseOptionalText(value, fieldName, maxLength = 120) {
+  if (value === undefined || value === null) return null;
+  const text = String(value).replace(/[\u0000-\u001f]/g, "").trim();
+  if (!text) return null;
+  if (text.length > maxLength) throw badRequest(`${fieldName} quá dài`);
+  return text;
+}
+
+function parseOptionalNumber(value, fieldName, minimum, maximum) {
+  if (value === undefined || value === "" || value === null) return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < minimum || parsed > maximum) {
+    throw badRequest(`${fieldName} không hợp lệ`);
+  }
+  return parsed;
+}
+
+function parseCameraOffset(value) {
+  const offset = parseOptionalInteger(value, "camera_time_offset_seconds", -MAX_CAMERA_OFFSET_SECONDS, MAX_CAMERA_OFFSET_SECONDS);
+  return offset ?? 0;
+}
+
+/** Thông tin file gốc trên máy PTG (RAW hoặc JPG). Thiếu hết -> ảnh upload kiểu cũ. */
+function parseOriginalInfo(body) {
+  const filename = parseOptionalText(body.original_filename, "original_filename", 255);
+  const extension = filename ? path.extname(filename).slice(1).toLowerCase() : null;
+  if (filename && !ORIGINAL_FORMATS.has(extension)) {
+    throw badRequest("Định dạng file gốc không được hỗ trợ", "UNSUPPORTED_ORIGINAL_FORMAT");
+  }
+  const checksum = body.original_checksum ? String(body.original_checksum).toLowerCase() : null;
+  if (checksum !== null && !CHECKSUM_PATTERN.test(checksum)) {
+    throw badRequest("original_checksum phải là SHA-256 dạng hex");
+  }
+  const sourceKind = body.source_kind || null;
+  if (sourceKind !== null && !SOURCE_KINDS.has(sourceKind)) {
+    throw badRequest("source_kind không hợp lệ");
+  }
+  return {
+    filename,
+    format: extension === "jpeg" ? "jpg" : extension,
+    sizeBytes: parseOptionalInteger(body.original_size_bytes, "original_size_bytes", 1),
+    checksum,
+    sourceKind,
+  };
+}
+
+function parseCameraInfo(body, capturedAt) {
+  return {
+    make: parseOptionalText(body.camera_make, "camera_make"),
+    model: parseOptionalText(body.camera_model, "camera_model"),
+    serial: parseOptionalText(body.camera_serial, "camera_serial", 64),
+    lensModel: parseOptionalText(body.lens_model, "lens_model"),
+    focalLengthMm: parseOptionalNumber(body.focal_length_mm, "focal_length_mm", 0.1, 5000),
+    fNumber: parseOptionalNumber(body.f_number, "f_number", 0.5, 128),
+    exposureTimeS: parseOptionalNumber(body.exposure_time_s, "exposure_time_s", 0.000001, 3600),
+    iso: parseOptionalInteger(body.iso, "iso", 1, 10_000_000),
+    // Giờ gốc của máy ảnh; client cũ chỉ gửi captured_at -> coi đó là giờ gốc.
+    exifCapturedAt: parseCapturedAt(body.exif_captured_at) ?? capturedAt,
+    timeOffsetSeconds: parseCameraOffset(body.camera_time_offset_seconds),
+  };
 }
 
 async function list(req, res, next) {
@@ -103,16 +194,13 @@ async function list(req, res, next) {
 
 async function upload(req, res, next) {
   let driveFile;
+  let thumbnailDriveFile;
   try {
     const file = req.files?.file?.[0];
     if (!file) throw badRequest("Cần gửi một file JPG trong field 'file'");
     const extension = path.extname(file.originalname).toLowerCase();
     const isJpeg = extension === ".jpg" || extension === ".jpeg";
-    const hasJpegSignature = file.buffer.length >= 3
-      && file.buffer[0] === 0xff
-      && file.buffer[1] === 0xd8
-      && file.buffer[2] === 0xff;
-    if (!isJpeg || file.mimetype !== "image/jpeg" || !hasJpegSignature) {
+    if (!isJpeg || file.mimetype !== "image/jpeg" || !hasJpegSignature(file.buffer)) {
       throw badRequest("Chỉ chấp nhận file JPG/JPEG hợp lệ", "INVALID_JPEG_FILE");
     }
 
@@ -135,6 +223,19 @@ async function upload(req, res, next) {
       if (existing) return res.status(200).json({ photo: existing });
     }
 
+    // Chống trùng theo nội dung: cùng checksum file gốc = PTG upload lại đúng ảnh đã có (chọn
+    // lại thư mục, chạy Cull 2 lần...) — trả ảnh cũ, không tạo bản thứ hai trên Drive.
+    const original = parseOriginalInfo(req.body);
+    if (original.checksum) {
+      const duplicate = await photoModel.findByChecksum(album.id, original.checksum);
+      if (duplicate) return res.status(200).json({ photo: duplicate, duplicate: true });
+    }
+
+    const thumbnailFile = req.files?.thumbnail?.[0] ?? null;
+    if (thumbnailFile && (!hasJpegSignature(thumbnailFile.buffer) || thumbnailFile.size > MAX_THUMBNAIL_BYTES)) {
+      throw badRequest("Thumbnail phải là JPG hợp lệ, tối đa 2 MB", "INVALID_THUMBNAIL");
+    }
+
     // L7 (FR-05, NFR-03) — album có người dưới 18 tuổi: KHÔNG dò mặt, không lưu vùng cắt khuôn
     // mặt, không trích embedding (tối thiểu hoá dữ liệu sinh trắc học theo Luật 91/2025/QH15).
     // Vùng cắt trình duyệt gửi kèm (nếu có) bị bỏ qua, chỉ tồn tại trong RAM của request này.
@@ -151,6 +252,7 @@ async function upload(req, res, next) {
     const width = parseOptionalInteger(req.body.width, "width", 1);
     const height = parseOptionalInteger(req.body.height, "height", 1);
     const capturedAt = parseCapturedAt(req.body.captured_at);
+    const camera = parseCameraInfo(req.body, capturedAt);
     const eyeStatus = req.body.eye_status || null;
     const cullingFlag = req.body.culling_flag || null;
     if (eyeStatus !== null && !["open", "squint", "closed"].includes(eyeStatus)) {
@@ -182,13 +284,39 @@ async function upload(req, res, next) {
     const displaySize = await getDisplaySize(file.buffer);
     const photographerId = req.photographer.photographerId;
 
-    driveFile = await uploadJpeg(photographerId, album.drive_folder_id, file);
+    // Tên lưu trữ duy nhất trong album: 2 máy ảnh cùng đánh số IMG_0001 -> "IMG_0001 (2)". Tên
+    // gốc vẫn giữ ở original_base_filename (danh sách tên file cho Lightroom cần tên thật).
+    const originalBaseFilename = getBaseFilename(file, req.body.original_base_filename);
+    const storedBaseFilename = await photoModel.nextFreeStoredBaseFilename(pool, album.id, originalBaseFilename);
+
+    driveFile = await uploadJpeg(photographerId, album.drive_folder_id, {
+      ...file,
+      originalname: `${storedBaseFilename}.jpg`,
+    });
+    // Thumbnail là file riêng trên Drive; lỗi thì bỏ qua — /view?size=thumb tự thu nhỏ từ preview.
+    if (thumbnailFile) {
+      thumbnailDriveFile = await uploadThumbnailJpeg(photographerId, album.drive_folder_id, {
+        ...thumbnailFile,
+        originalname: `${storedBaseFilename}.jpg`,
+      }).catch((thumbError) => {
+        console.error("Không upload được thumbnail lên Drive:", thumbError.message);
+        return null;
+      });
+    }
     let photo;
     try {
       photo = await photoModel.createPhoto({
         albumId: album.id,
         driveFileId: driveFile.id,
-        originalBaseFilename: getBaseFilename(file, req.body.original_base_filename),
+        originalBaseFilename,
+        storedBaseFilename,
+        onStoredNameChange: async (name) => {
+          await renameFile(photographerId, driveFile.id, `${name}.jpg`);
+          if (thumbnailDriveFile) await renameFile(photographerId, thumbnailDriveFile.id, `${name}.jpg`);
+        },
+        original,
+        camera,
+        thumbnailDriveFileId: thumbnailDriveFile?.id ?? null,
         width: width ?? displaySize.width,
         height: height ?? displaySize.height,
         fileSizeBytes: file.size,
@@ -203,19 +331,32 @@ async function upload(req, res, next) {
         faceIndexStatus: skipFaceIndex ? "skipped" : "pending",
       });
     } catch (insertError) {
-      // 2 request cùng client_upload_id chạy chồng nhau: request kia đã tạo ảnh trước — xoá
-      // file vừa upload thừa (khối catch ngoài), trả về ảnh đã có.
-      const existing = insertError.code === "23505" && clientUploadId
-        ? await photoModel.findByClientUploadId(album.id, clientUploadId)
-        : null;
+      // 2 request chạy chồng nhau cùng client_upload_id (trình duyệt thử lại) hoặc cùng
+      // checksum (cùng 1 file gốc): request kia đã tạo ảnh trước — xoá file vừa upload thừa
+      // (khối catch ngoài), trả về ảnh đã có.
+      let existing = null;
+      let isDuplicate = false;
+      if (insertError.code === "23505" && clientUploadId) {
+        existing = await photoModel.findByClientUploadId(album.id, clientUploadId);
+      }
+      if (!existing && insertError.code === "23505" && original.checksum) {
+        existing = await photoModel.findByChecksum(album.id, original.checksum);
+        isDuplicate = existing !== null;
+      }
       if (!existing) throw insertError;
-      await deleteFile(photographerId, driveFile.id).catch((cleanupError) =>
-        console.error("Không thể xoá file ảnh upload trùng trên Drive:", cleanupError.message)
-      );
-      return res.status(200).json({ photo: existing });
+      for (const orphan of [driveFile, thumbnailDriveFile]) {
+        if (!orphan?.id) continue;
+        await deleteFile(photographerId, orphan.id).catch((cleanupError) =>
+          console.error("Không thể xoá file ảnh upload trùng trên Drive:", cleanupError.message)
+        );
+      }
+      driveFile = null;
+      thumbnailDriveFile = null;
+      return res.status(200).json(isDuplicate ? { photo: existing, duplicate: true } : { photo: existing });
     }
     // Từ đây file Drive đã thuộc về 1 dòng photos — lỗi phía sau không được xoá nó.
     driveFile = null;
+    thumbnailDriveFile = null;
 
     if (burstClusterId && isBestInCluster) {
       await burstClusterModel.setBestPhoto(burstClusterId, photo.id);
@@ -243,9 +384,10 @@ async function upload(req, res, next) {
 
     res.status(201).json({ photo });
   } catch (error) {
-    if (driveFile?.id) {
+    for (const orphan of [driveFile, thumbnailDriveFile]) {
+      if (!orphan?.id) continue;
       try {
-        await deleteFile(req.photographer.photographerId, driveFile.id);
+        await deleteFile(req.photographer.photographerId, orphan.id);
       } catch (cleanupError) {
         console.error("Không thể rollback file ảnh trên Drive:", cleanupError.message);
       }
@@ -293,8 +435,12 @@ async function view(req, res, next) {
       return res.send(Buffer.from(cached, "base64"));
     }
 
-    const original = await downloadFileBuffer(req.photographer.photographerId, photo.drive_file_id);
-    const resized = await resizeToLongEdge(original, sizePreset.maxEdgePx, sizePreset.quality);
+    // size=thumb: tải thẳng thumbnail đã tách sẵn (vài chục KB) thay vì cả bản preview.
+    const source = await downloadFileBuffer(
+      req.photographer.photographerId,
+      sourceFileIdForSize(photo, req.query.size)
+    );
+    const resized = await resizeToLongEdge(source, sizePreset.maxEdgePx, sizePreset.quality);
     redis
       .set(cacheKey, resized.toString("base64"), "EX", ADMIN_THUMBNAIL_CACHE_TTL_SECONDS)
       .catch((err) => console.error("Lỗi ghi cache thumbnail admin:", err.message));
@@ -305,4 +451,55 @@ async function view(req, res, next) {
   }
 }
 
-module.exports = { list, upload, view };
+async function findOwnedAlbum(req, res) {
+  const album = await albumModel.findByIdForPhotographer(
+    req.params.albumId,
+    req.photographer.photographerId
+  );
+  if (!album) {
+    res.status(404).json({ error: "ALBUM_NOT_FOUND", message: "Không tìm thấy album" });
+    return null;
+  }
+  return album;
+}
+
+// Đồng bộ giờ nhiều máy ảnh — liệt kê các thân máy trong album kèm khoảng giờ chụp gốc.
+async function listCameras(req, res, next) {
+  try {
+    const album = await findOwnedAlbum(req, res);
+    if (!album) return;
+    res.json({ cameras: await photoModel.listCameras(album.id) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+// PTG đặt độ lệch giờ cho 1 thân máy (VD máy phụ chạy chậm 2 phút): captured_at của mọi ảnh
+// máy đó được tính lại từ giờ EXIF gốc — thứ tự ảnh trong album đổi theo ngay.
+async function setCameraOffset(req, res, next) {
+  try {
+    const album = await findOwnedAlbum(req, res);
+    if (!album) return;
+    const cameraKey = typeof req.body?.camera_key === "string" ? req.body.camera_key : null;
+    if (cameraKey === null || cameraKey.length > 400) throw badRequest("camera_key không hợp lệ");
+    const offsetValue = req.body?.time_offset_seconds;
+    if (offsetValue === undefined || offsetValue === null || offsetValue === "") {
+      throw badRequest("Cần time_offset_seconds");
+    }
+    const offset = parseOptionalInteger(
+      offsetValue,
+      "time_offset_seconds",
+      -MAX_CAMERA_OFFSET_SECONDS,
+      MAX_CAMERA_OFFSET_SECONDS
+    );
+    const updated = await photoModel.setCameraTimeOffset(album.id, cameraKey, offset);
+    if (updated === 0) {
+      return res.status(404).json({ error: "CAMERA_NOT_FOUND", message: "Album không có ảnh của máy này" });
+    }
+    res.json({ updated, cameras: await photoModel.listCameras(album.id) });
+  } catch (error) {
+    next(error);
+  }
+}
+
+module.exports = { list, upload, view, listCameras, setCameraOffset };

@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
-import { isAxiosError } from "axios";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useWindowVirtualizer } from "@tanstack/react-virtual";
 import { api } from "../../lib/api";
@@ -16,6 +15,7 @@ import BatchDownloadModal, {
   type DownloadablePhoto,
 } from "../../components/BatchDownloadModal";
 import { isMobileDevice } from "../../lib/mobileDownloadService";
+import { DOWNLOAD_KIND_LABEL, type DownloadKind } from "../../lib/clientAccess";
 
 interface PublicPhoto {
   id: string;
@@ -31,11 +31,31 @@ interface PublicPhoto {
   is_best_in_cluster: boolean;
   // L5 — khách hiện tại đã thả tim ảnh này chưa (BE trả kèm để giữ trạng thái khi tải lại trang).
   is_selected?: boolean;
+  /** Sprint 4 — chọn theo nhóm: tên những người trong nhóm đã chọn ảnh này. */
+  selected_by?: string[];
 }
 
 interface PhotoListResponse {
   photos: PublicPhoto[];
-  selection?: { selected_count: number; max_selectable_photos: number | null; completed_at?: string | null };
+  selection?: {
+    selected_count: number;
+    max_selectable_photos: number | null;
+    completed_at?: string | null;
+    group?: { id: string; name: string };
+  };
+}
+
+// Sprint 4 — mật độ lưới (khách chọn, nhớ trên máy): "large" ít cột ảnh to, "compact" nhiều cột
+// để lướt nhanh album vài nghìn ảnh trên điện thoại.
+type GridDensity = "large" | "compact";
+const DENSITY_KEY = "lensproof.gallery.density";
+
+function readDensity(): GridDensity {
+  try {
+    return localStorage.getItem(DENSITY_KEY) === "compact" ? "compact" : "large";
+  } catch {
+    return "large";
+  }
 }
 
 
@@ -50,14 +70,17 @@ interface DownloadListResponse {
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL;
 
-const GRID_GAP_PX = 12;
-const PAGE_SIZE = 24;
+function useColumnCount(containerWidth: number, density: GridDensity): number {
+  const compact = density === "compact";
+  if (containerWidth === 0) return compact ? 3 : 2;
+  if (containerWidth < 640) return compact ? 3 : 2;
+  if (containerWidth < 768) return compact ? 4 : 3;
+  return compact ? 6 : 4;
+}
 
-function useColumnCount(containerWidth: number): number {
-  if (containerWidth === 0) return 2;
-  if (containerWidth < 640) return 2;
-  if (containerWidth < 768) return 3;
-  return 4;
+function gapFor(density: GridDensity, containerWidth: number): number {
+  if (density === "compact") return containerWidth < 640 ? 4 : 6;
+  return containerWidth < 640 ? 8 : 12;
 }
 
 function formatRelativeTime(iso: string): string {
@@ -72,7 +95,9 @@ function formatRelativeTime(iso: string): string {
 }
 
 export default function AlbumGalleryPage() {
-  const { album } = useClientAlbum();
+  const { album, access, error: albumError } = useClientAlbum();
+  const { permissions } = access;
+  const canSelect = permissions.can_select;
   const {
     selected,
     selectedCount,
@@ -88,15 +113,26 @@ export default function AlbumGalleryPage() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [searchParams] = useSearchParams();
-  const showLikedOnly = searchParams.get("view") === "liked";
+  const showLikedOnly = canSelect && searchParams.get("view") === "liked";
   const [photos, setPhotos] = useState<PublicPhoto[]>([]);
+  const [photosLoaded, setPhotosLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>("all");
-  // Số ảnh đang render, gắn với "khoá" danh sách hiện tại (bộ lọc + chế độ Yêu thích): đổi
-  // bộ lọc thì khoá đổi và số ảnh tự về PAGE_SIZE ngay trong lúc render — không cần effect.
-  const listKey = `${showLikedOnly ? "liked" : "all"}|${filter}`;
-  const [paging, setPaging] = useState({ key: listKey, count: PAGE_SIZE });
-  const visibleCount = paging.key === listKey ? paging.count : PAGE_SIZE;
+  const [density, setDensity] = useState<GridDensity>(readDensity);
+  const [groupName, setGroupName] = useState<string | null>(null);
+  const [welcomeDismissed, setWelcomeDismissed] = useState(false);
+  const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
+  // Ảnh mở gần nhất trong lightbox — đóng lightbox thì cuộn lưới về đúng ảnh đó.
+  const lastOpenedRef = useRef<string | null>(null);
+
+  function changeDensity(next: GridDensity) {
+    setDensity(next);
+    try {
+      localStorage.setItem(DENSITY_KEY, next);
+    } catch {
+      // Trình duyệt chặn localStorage — chỉ không nhớ lựa chọn.
+    }
+  }
 
   const [openPhotoId, setOpenPhotoId] = useState<string | null>(null);
   const [compareMode, setCompareMode] = useState(false);
@@ -148,25 +184,24 @@ export default function AlbumGalleryPage() {
 
   useEffect(() => {
     if (!albumId) return;
+    const controller = new AbortController();
     api
-      .get<PhotoListResponse>(`/api/public/albums/${albumId}/photos`)
+      .get<PhotoListResponse>(`/api/public/albums/${albumId}/photos`, { signal: controller.signal })
       .then(({ data }) => {
+        if (controller.signal.aborted) return;
         setPhotos(data.photos);
+        setPhotosLoaded(true);
+        setGroupName(data.selection?.group?.name ?? null);
         hydrate(
           data.photos.filter((p) => p.is_selected).map((p) => p.id),
-          data.selection?.max_selectable_photos ?? null,
-          data.selection?.completed_at ?? null
+          data.selection?.max_selectable_photos,
+          data.selection?.completed_at
         );
       })
       .catch((err) => {
-        if (
-          isAxiosError(err) &&
-          (err.response?.status === 401 || err.response?.status === 403)
-        ) {
-          return; // ClientAlbumContext đã lo redirect về trang PIN.
-        }
-        setError(getErrorMessage(err, "Không tải được danh sách ảnh"));
+        if (!controller.signal.aborted) setError(getErrorMessage(err, "Không tải được danh sách ảnh"));
       });
+    return () => controller.abort();
   }, [albumId, hydrate]);
 
   async function submitSelection() {
@@ -185,6 +220,7 @@ export default function AlbumGalleryPage() {
       });
       return;
     }
+    lastOpenedRef.current = photo.id;
     setOpenPhotoId(photo.id);
   }
 
@@ -196,33 +232,9 @@ export default function AlbumGalleryPage() {
     return result;
   }, [photos, showLikedOnly, filter, selected]);
 
-  // Bước — chỉ render `visibleCount` ảnh đầu, tự tăng dần khi khách lướt gần tới cuối lưới
-  // (IntersectionObserver theo dõi sentinel cuối trang), thay vì luôn virtualize toàn bộ
-  // hàng nghìn ảnh cùng lúc ngay khi vào trang.
-  const visiblePhotos = filteredPhotos.slice(0, visibleCount);
-  const hasMore = visibleCount < filteredPhotos.length;
-
-  // Dùng ref dạng callback (thay useRef) vì sentinel chỉ mount khi hasMore === true — nếu
-  // dùng useRef + effect deps rỗng, observer sẽ được gắn (hoặc không) đúng 1 lần lúc mount,
-  // có thể là lúc sentinel chưa tồn tại, và không bao giờ gắn lại được nữa.
-  const [sentinelNode, setSentinelNode] = useState<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!sentinelNode || !hasMore) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0].isIntersecting) {
-          setPaging((p) => ({
-            key: listKey,
-            count: (p.key === listKey ? p.count : PAGE_SIZE) + PAGE_SIZE,
-          }));
-        }
-      },
-      { rootMargin: "800px 0px" }
-    );
-    observer.observe(sentinelNode);
-    return () => observer.disconnect();
-  }, [sentinelNode, hasMore, listKey]);
+  // Sprint 4 — virtualize TOÀN BỘ danh sách theo hàng (bỏ lớp "tải thêm 24 ảnh" chồng lên
+  // trước đây: vừa thừa vì lưới đã virtualize, vừa làm lightbox/cuộn tới ảnh ở xa bị hụt).
+  const visiblePhotos = filteredPhotos;
 
   // Bước 2.4 — virtualize theo hàng (chỉ render vài hàng quanh viewport) để album vài nghìn
   // ảnh không mount toàn bộ <img> cùng lúc. useWindowVirtualizer dùng scroll của window nên
@@ -233,27 +245,52 @@ export default function AlbumGalleryPage() {
   // được gắn và containerWidth mãi mãi bằng 0 (lưới ảnh kẹt ở fallback 2 cột).
   const [containerNode, setContainerNode] = useState<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(0);
+  // Sprint 4 — vị trí lưới trong trang: lưới nằm dưới tiêu đề/bộ lọc vài trăm px, thiếu
+  // scrollMargin thì virtualizer tính hàng đang hiện lệch đúng chừng đó (hàng đầu bị cắt/trắng).
+  const [scrollMargin, setScrollMargin] = useState(0);
 
   useEffect(() => {
     if (!containerNode) return;
-    const observer = new ResizeObserver((entries) => {
-      setContainerWidth(entries[0].contentRect.width);
-    });
+    const update = () => {
+      setContainerWidth(containerNode.getBoundingClientRect().width);
+      setScrollMargin(containerNode.getBoundingClientRect().top + window.scrollY);
+    };
+    update();
+    const observer = new ResizeObserver(update);
     observer.observe(containerNode);
+    // Nội dung phía trên lưới đổi cao (banner, lỗi...) cũng đẩy lưới xuống.
+    if (containerNode.parentElement) observer.observe(containerNode.parentElement);
     return () => observer.disconnect();
   }, [containerNode]);
 
-  const columns = useColumnCount(containerWidth);
+  const columns = useColumnCount(containerWidth, density);
+  const gridGap = gapFor(density, containerWidth);
   const itemSize =
-    containerWidth > 0 ? (containerWidth - GRID_GAP_PX * (columns - 1)) / columns : 0;
-  const rowHeight = itemSize > 0 ? itemSize + GRID_GAP_PX : 160;
+    containerWidth > 0 ? (containerWidth - gridGap * (columns - 1)) / columns : 0;
+  const rowHeight = itemSize > 0 ? itemSize + gridGap : 160;
   const rowCount = Math.ceil(visiblePhotos.length / columns);
 
   const rowVirtualizer = useWindowVirtualizer({
     count: rowCount,
     estimateSize: () => rowHeight,
-    overscan: 3,
+    overscan: 4,
+    scrollMargin,
   });
+
+  // Đổi số cột / bề rộng -> chiều cao hàng đổi: báo virtualizer đo lại.
+  useEffect(() => {
+    rowVirtualizer.measure();
+  }, [rowHeight, columns, rowVirtualizer]);
+
+  function closeLightbox() {
+    setOpenPhotoId(null);
+    const id = lastOpenedRef.current;
+    const index = id ? visiblePhotos.findIndex((p) => p.id === id) : -1;
+    if (index >= 0) rowVirtualizer.scrollToIndex(Math.floor(index / columns), { align: "auto" });
+  }
+
+  // Sprint 4 — loại file khách được tải (ngoài "ảnh hoàn thiện" giữ nguyên luồng cũ).
+  const extraDownloadKinds = (["preview", "jpg", "raw"] as DownloadKind[]).filter((kind) => permissions.downloads[kind]);
 
   const compareTargets = useMemo(
     () => photos.filter((p) => compareSelection.includes(p.id)),
@@ -268,21 +305,22 @@ export default function AlbumGalleryPage() {
     );
   }, [photos]);
 
-  if (error) {
+  if (error || albumError) {
     return (
       <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-950/50 px-4 py-3 text-sm text-rose-200">
-        {error}
+        {error || albumError}
       </div>
     );
   }
 
-  if (!album) {
+  if (!album || !photosLoaded) {
     return <GallerySkeleton />;
   }
 
   const selectionLabel =
     maxSelectable !== null ? `${selectedCount} / ${maxSelectable} ảnh` : `${selectedCount} ảnh`;
-  const selectionProgress = maxSelectable ? Math.min(1, selectedCount / maxSelectable) : 0;
+  const selectionProgress = maxSelectable === null ? 0 :
+    maxSelectable === 0 ? 1 : Math.min(1, selectedCount / maxSelectable);
   const completedText = completedAt
     ? new Date(completedAt).toLocaleString("vi-VN", { dateStyle: "short", timeStyle: "short" })
     : null;
@@ -307,7 +345,31 @@ export default function AlbumGalleryPage() {
         {showLikedOnly && <span className="truncate text-zinc-500">{album.name}</span>}
       </p>
 
-      {completedAt && (
+      {access.identity_verified === false && (
+        <div role="status" className="mt-4 rounded-2xl border border-amber-500/30 bg-amber-950/40 p-4 text-sm text-amber-100">
+          <p className="font-semibold">Bạn đang xem ở chế độ chỉ xem</p>
+          <p className="mt-1 text-pretty text-amber-200/80">
+            Số điện thoại này đã được dùng để chọn ảnh trên một thiết bị khác. Để bảo vệ lựa chọn của bạn, thiết bị này
+            chỉ xem được ảnh. Hãy mở album trên thiết bị cũ, dùng link mời cá nhân, hoặc nhờ nhiếp ảnh gia “cho phép thiết bị mới”.
+          </p>
+        </div>
+      )}
+
+      {album.welcome_message && !welcomeDismissed && !showLikedOnly && (
+        <div className="mt-4 flex items-start justify-between gap-3 rounded-2xl border border-white/10 bg-zinc-900/60 p-4 text-sm text-zinc-300">
+          <p className="whitespace-pre-line text-pretty">{album.welcome_message}</p>
+          <button
+            type="button"
+            onClick={() => setWelcomeDismissed(true)}
+            aria-label="Ẩn lời chào"
+            className="flex size-9 shrink-0 items-center justify-center rounded-lg text-zinc-500 hover:bg-white/10 hover:text-white"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {canSelect && completedAt && (
         <div
           role="status"
           className="mt-4 flex flex-col gap-3 rounded-2xl border border-emerald-500/25 bg-emerald-950/40 p-4 sm:flex-row sm:items-center sm:justify-between"
@@ -361,7 +423,45 @@ export default function AlbumGalleryPage() {
           >
             {compareMode ? "Thoát so sánh" : "So sánh 2 ảnh"}
           </button>
-          {album.download_zip_unlocked &&
+          {extraDownloadKinds.length > 0 && (
+            <div className="relative flex-1 sm:flex-none">
+              <button
+                type="button"
+                aria-expanded={downloadMenuOpen}
+                onClick={() => setDownloadMenuOpen((open) => !open)}
+                className="h-10 w-full rounded-[10px] bg-sky-500/15 px-3 text-sm font-medium text-sky-300 transition-colors hover:bg-sky-500/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+              >
+                Tải ảnh ▾
+              </button>
+              {downloadMenuOpen && (
+                <div className="absolute right-0 z-40 mt-1 w-64 overflow-hidden rounded-xl border border-white/10 bg-zinc-900 shadow-2xl">
+                  {extraDownloadKinds.map((kind) => (
+                    <a
+                      key={kind}
+                      href={`${API_BASE_URL}/api/public/albums/${albumId}/files-zip?kind=${kind}`}
+                      onClick={() => setDownloadMenuOpen(false)}
+                      className="flex min-h-11 items-center justify-between px-3 text-sm text-zinc-100 hover:bg-white/5"
+                    >
+                      <span>{DOWNLOAD_KIND_LABEL[kind]} (.zip)</span>
+                    </a>
+                  ))}
+                  <p className="border-t border-white/10 px-3 py-2 text-xs text-zinc-500">
+                    {permissions.downloads.scope === "all" ? "Toàn bộ album" : "Chỉ ảnh bạn đã chọn"}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+          <SegmentedControl<GridDensity>
+            label="Kích thước ảnh"
+            value={density}
+            onChange={changeDensity}
+            segments={[
+              { value: "large", label: "Lớn" },
+              { value: "compact", label: "Nhỏ" },
+            ]}
+          />
+          {permissions.downloads.final &&
             (isMobile ? (
               <button
                 type="button"
@@ -416,9 +516,10 @@ export default function AlbumGalleryPage() {
                     left: 0,
                     width: "100%",
                     height: virtualRow.size,
-                    transform: `translateY(${virtualRow.start}px)`,
+                    transform: `translateY(${virtualRow.start - rowVirtualizer.options.scrollMargin}px)`,
+                    gap: gridGap,
                   }}
-                  className="flex gap-3"
+                  className="flex"
                 >
                   {rowPhotos.map((photo) => {
                     const isPhotoSelected = selected.has(photo.id);
@@ -434,7 +535,10 @@ export default function AlbumGalleryPage() {
                       >
                         <button
                           type="button"
-                          onClick={() => handleCardClick(photo)}
+                          onClick={(event) => {
+                            event.currentTarget.focus({ preventScroll: true });
+                            handleCardClick(photo);
+                          }}
                           aria-label={
                             compareMode
                               ? `${inCompare ? "Bỏ" : "Chọn"} ảnh ${photo.original_base_filename} để so sánh`
@@ -465,6 +569,12 @@ export default function AlbumGalleryPage() {
                             </span>
                           ))}
 
+                        {photo.selected_by && photo.selected_by.length > 0 && density === "large" && (
+                          <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 to-transparent px-2 pb-1.5 pt-4 text-[11px] font-medium text-rose-100">
+                            ♥ {photo.selected_by.join(", ")}
+                          </span>
+                        )}
+
                         {compareMode ? (
                           <span
                             aria-hidden="true"
@@ -474,7 +584,7 @@ export default function AlbumGalleryPage() {
                           >
                             {inCompare ? <CheckIcon size={16} /> : <PlusIcon size={16} />}
                           </span>
-                        ) : (
+                        ) : !canSelect ? null : (
                           <button
                             type="button"
                             onClick={() => toggleHeart(photo.id)}
@@ -513,11 +623,6 @@ export default function AlbumGalleryPage() {
             })}
           </div>
 
-          {hasMore && (
-            <div ref={setSentinelNode} className="mt-6 flex justify-center py-4">
-              <span className="text-sm text-zinc-400">Đang tải thêm ảnh…</span>
-            </div>
-          )}
         </>
       )}
 
@@ -532,13 +637,17 @@ export default function AlbumGalleryPage() {
           onNavigate={(direction) => {
             const idx = filteredPhotos.findIndex((p) => p.id === openPhotoId);
             const next = filteredPhotos[idx + direction];
-            if (next) setOpenPhotoId(next.id);
+            if (next) {
+              lastOpenedRef.current = next.id;
+              setOpenPhotoId(next.id);
+            }
           }}
-          isSelected={selected.has(openPhotoId)}
-          onToggleSelect={() => toggleHeart(openPhotoId)}
+          isSelected={canSelect ? selected.has(openPhotoId) : undefined}
+          onToggleSelect={canSelect ? () => toggleHeart(openPhotoId) : undefined}
           selectionSummary={{ selectedCount, maxSelectable }}
           readOnly={Boolean(completedAt)}
-          onClose={() => setOpenPhotoId(null)}
+          commentsDisabled={!permissions.can_comment}
+          onClose={closeLightbox}
         />
       )}
 
@@ -561,7 +670,8 @@ export default function AlbumGalleryPage() {
           left={compareTargets[0]}
           right={compareTargets[1]}
           isSelected={(id) => selected.has(id)}
-          onToggleSelect={toggleHeart}
+          onToggleSelect={canSelect ? toggleHeart : undefined}
+          selectionDisabled={(id) => expired || Boolean(completedAt) || (!selected.has(id) && limitReached)}
           onClose={() => {
             setCompareMode(false);
             setCompareSelection([]);
@@ -570,12 +680,13 @@ export default function AlbumGalleryPage() {
       )}
 
       {/* Thanh hành động đáy: mobile nằm ngay trên thanh tab, desktop là thanh nổi giữa màn hình. */}
+      {canSelect && (
       <div data-fixed-bar className="fixed inset-x-0 bottom-[calc(3.25rem+env(safe-area-inset-bottom))] z-30 px-3 pb-2 md:bottom-5 md:px-6 md:pb-0">
         <div className="mx-auto flex max-w-xl items-center gap-3 rounded-2xl border border-white/10 bg-zinc-900/85 p-2 pl-4 shadow-2xl shadow-black/50 backdrop-blur-xl backdrop-saturate-150">
           <div className="min-w-0 flex-1" aria-live="polite">
             <p className="flex items-center gap-1.5 text-sm font-semibold tabular-nums text-zinc-100">
               <HeartIcon size={15} className="text-rose-400" fill="currentColor" />
-              Đã chọn {selectionLabel}
+              {groupName ? `Nhóm ${groupName} · ` : ""}Đã chọn {selectionLabel}
             </p>
             {maxSelectable !== null ? (
               <div
@@ -583,8 +694,9 @@ export default function AlbumGalleryPage() {
                 role="progressbar"
                 aria-label="Tiến độ chọn ảnh"
                 aria-valuemin={0}
-                aria-valuemax={maxSelectable}
-                aria-valuenow={selectedCount}
+                aria-valuemax={Math.max(1, maxSelectable)}
+                aria-valuenow={Math.min(selectedCount, maxSelectable)}
+                aria-valuetext={selectionLabel}
               >
                 <div
                   className={`h-full rounded-full transition-[width] duration-300 ${limitReached ? "bg-amber-400" : "bg-rose-400"}`}
@@ -593,6 +705,11 @@ export default function AlbumGalleryPage() {
               </div>
             ) : (
               <p className="mt-0.5 truncate text-xs text-zinc-500">Không giới hạn số ảnh</p>
+            )}
+            {limitReached && !completedAt && (
+              <p className="mt-1 text-xs text-amber-200">
+                {maxSelectable === 0 ? "Album chưa cho chọn ảnh." : "Bỏ chọn một ảnh để chọn ảnh khác."}
+              </p>
             )}
           </div>
           {completedAt ? (
@@ -604,13 +721,14 @@ export default function AlbumGalleryPage() {
               type="button"
               onClick={() => setConfirmOpen(true)}
               disabled={expired || selectedCount === 0}
-              className="h-11 shrink-0 rounded-xl bg-indigo-500 px-4 text-sm font-semibold text-white shadow-lg shadow-indigo-500/25 transition-[background-color,transform] hover:bg-indigo-400 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300 disabled:bg-zinc-700 disabled:text-zinc-400 disabled:shadow-none"
+              className="h-11 shrink-0 rounded-xl bg-[var(--brand,#6366f1)] px-4 text-sm font-semibold text-white shadow-lg shadow-black/25 transition-[background-color,transform] hover:bg-indigo-400 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300 disabled:bg-zinc-700 disabled:text-zinc-400 disabled:shadow-none"
             >
               Gửi lựa chọn
             </button>
           )}
         </div>
       </div>
+      )}
 
       <ActionSheet
         open={confirmOpen}

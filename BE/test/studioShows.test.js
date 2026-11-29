@@ -496,3 +496,54 @@ test("swagger documents the studio endpoints", () => {
   }
   assert.ok(swaggerSpec.components.schemas.SubmitShowRequest);
 });
+
+// ------------------------------------------------------------------ mẫu tên file nén RAW
+test("raw zip name template: validation rules", () => {
+  assert.equal(rules.validateRawZipNameTemplate(undefined), undefined);
+  assert.equal(rules.validateRawZipNameTemplate(null), null);
+  assert.equal(rules.validateRawZipNameTemplate("   "), null);
+  assert.equal(rules.validateRawZipNameTemplate(" {ngay}  {tho} RAW.zip "), "{ngay} {tho} RAW");
+  for (const bad of ["{ngay}/{tho}", "a:b", "{abc}", "x {lop", "x }", "RAW.", 42]) {
+    assert.throws(() => rules.validateRawZipNameTemplate(bad), { code: "INVALID_RAW_ZIP_NAME_TEMPLATE" }, String(bad));
+  }
+  assert.throws(() => rules.validateRawZipNameTemplate("x".repeat(161)), { code: "INVALID_RAW_ZIP_NAME_TEMPLATE" });
+});
+
+test("studio sets the raw zip name template; crew sees it; only the owner can change it", async () => {
+  const endTime = new Date(Date.now() - 60 * 60 * 1000);
+  const created = await as("studio").post(
+    "/api/studio/shows",
+    showBody(endTime, { class_name: "12Z9", raw_zip_name_template: "{ma_show}_{tho}_RAW" })
+  );
+  assert.equal(created.statusCode, 201);
+  const { show } = created.body;
+  assert.equal(show.raw_zip_name_template, "{ma_show}_{tho}_RAW");
+  assert.equal(show.raw_zip_name_template_default, rules.DEFAULT_RAW_ZIP_NAME_TEMPLATE);
+
+  const bad = await as("studio").post("/api/studio/shows", showBody(endTime, { raw_zip_name_template: "{x}" }));
+  assert.equal(bad.statusCode, 400);
+  assert.equal(bad.body.code ?? bad.body.error, "INVALID_RAW_ZIP_NAME_TEMPLATE");
+
+  const joined = await as("photo").post("/api/studio/shows/join", { invite_code: show.invite_code, member_role: "crew" });
+  assert.equal(joined.statusCode, 200);
+  const crewView = await as("photo").get(`/api/studio/shows/${show.id}`);
+  assert.equal(crewView.body.show.raw_zip_name_template, "{ma_show}_{tho}_RAW");
+
+  const denied = await as("photo").patch(`/api/studio/shows/${show.id}/settings`, { raw_zip_name_template: "{tho}" });
+  assert.equal(denied.statusCode, 403);
+  const outsider = await as("outsider").patch(`/api/studio/shows/${show.id}/settings`, { raw_zip_name_template: "{tho}" });
+  assert.equal(outsider.statusCode, 404);
+  const empty = await as("studio").patch(`/api/studio/shows/${show.id}/settings`, {});
+  assert.equal(empty.statusCode, 400);
+
+  const updated = await as("studio").patch(`/api/studio/shows/${show.id}/settings`, {
+    raw_zip_name_template: "{ngay} {lop} {tho} {vai_tro}",
+  });
+  assert.equal(updated.statusCode, 200);
+  assert.equal(updated.body.show.raw_zip_name_template, "{ngay} {lop} {tho} {vai_tro}");
+  assert.equal(updated.body.show.invite_code, show.invite_code);
+
+  const reset = await as("studio").patch(`/api/studio/shows/${show.id}/settings`, { raw_zip_name_template: null });
+  assert.equal(reset.statusCode, 200);
+  assert.equal(reset.body.show.raw_zip_name_template, null);
+});

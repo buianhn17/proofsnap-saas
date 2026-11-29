@@ -2,10 +2,11 @@ const express = require("express");
 const { registerUuidParams } = require("../middlewares/validateUuidParams");
 const overviewController = require("../controllers/overviewController");
 const { requireAuth } = require("../middlewares/authMiddleware");
+const privacyController = require("../controllers/privacyController");
 
 // Admin Portal: Bảng điều khiển, Khách hàng, Cài đặt — mount tại /api.
 const router = express.Router();
-registerUuidParams(router, ["clientId"]);
+registerUuidParams(router, ["clientId", "albumId"]);
 
 /**
  * @swagger
@@ -117,5 +118,38 @@ router.route("/clients/:clientId")
 router.route("/settings")
   .get(requireAuth, overviewController.getSettings)
   .patch(requireAuth, overviewController.updateSettings);
+
+/**
+ * @swagger
+ * /api/clients/{clientId}/reset-device:
+ *   post:
+ *     summary: Cho phép thiết bị mới cho 1 khách (khách đổi điện thoại / xoá cookie)
+ *     tags: [Privacy]
+ *     security:
+ *       - cookieAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: clientId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200: { description: Đã cho phép thiết bị mới }
+ *       404: { description: Không phải khách của photographer này }
+ * /api/albums/{albumId}/consent-audit:
+ *   get:
+ *     summary: Nhật ký đồng ý tìm khuôn mặt của album (format=csv để tải file)
+ *     tags: [Privacy]
+ *     security:
+ *       - cookieAuth: []
+ *     parameters:
+ *       - $ref: '#/components/parameters/AlbumId'
+ *       - in: query
+ *         name: format
+ *         schema: { type: string, enum: [json, csv] }
+ *     responses:
+ *       200: { description: "{ consent_logs, events } hoặc file CSV" }
+ */
+router.post("/clients/:clientId/reset-device", requireAuth, privacyController.resetClientDevice);
+router.get("/albums/:albumId/consent-audit", requireAuth, privacyController.consentAudit);
 
 module.exports = router;

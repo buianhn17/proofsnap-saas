@@ -58,6 +58,9 @@ export interface StudioShow {
   status: ShowStatus;
   studio_name: string;
   created_at: string;
+  /** Mẫu tên file .zip RAW khi thợ nộp; null = dùng raw_zip_name_template_default. */
+  raw_zip_name_template?: string | null;
+  raw_zip_name_template_default?: string;
   stats: ShowStats;
   submitters?: ShowSubmitter[];
   my_role?: MemberRole;

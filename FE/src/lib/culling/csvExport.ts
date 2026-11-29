@@ -21,9 +21,12 @@ export function buildCsv(
 }
 
 export function downloadCsv(fileName: string, csvContent: string) {
-  const blob = new Blob(["﻿" + csvContent], {
-    type: "text/csv;charset=utf-8;",
-  });
+  // BOM để Excel nhận đúng UTF-8 (tiếng Việt).
+  downloadTextFile(fileName, "﻿" + csvContent, "text/csv;charset=utf-8;");
+}
+
+export function downloadTextFile(fileName: string, content: string, mimeType = "text/plain;charset=utf-8;") {
+  const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

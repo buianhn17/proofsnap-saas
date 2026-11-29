@@ -5,7 +5,21 @@ function notFoundHandler(req, res) {
   });
 }
 
+const { classifyDriveError } = require("../utils/driveErrors");
+
 function errorHandler(err, req, res, next) {
+  // Sprint 3 — lỗi Google Drive trả mã ổn định (driveErrors.js) để FE biết thử lại hay dừng.
+  const driveError = err?.statusCode ? null : classifyDriveError(err);
+  if (driveError) {
+    console.error(`${req.method} ${req.originalUrl} [${driveError.code}]`, err.message);
+    if (res.headersSent) return res.destroy(err);
+    if (driveError.retryAfterSeconds) res.setHeader("Retry-After", String(driveError.retryAfterSeconds));
+    return res.status(driveError.statusCode).json({
+      error: driveError.code,
+      message: driveError.message,
+      retryable: driveError.retryable,
+    });
+  }
   const isDriveScopeError = err.code === 403
     && String(err.message).toLowerCase().includes("insufficient authentication scopes");
   // Lỗi multer khác (sai loại file, quá số file...) là lỗi request, không phải lỗi máy chủ —

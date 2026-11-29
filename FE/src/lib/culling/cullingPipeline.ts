@@ -5,6 +5,7 @@
 
 import type { FaceLandmarker } from "@mediapipe/tasks-vision";
 import type { LocalPhotoFile } from "../localPhotoFile";
+import { scaledCanvas } from "./scaledCanvas";
 import { computeSharpnessScore } from "./sharpness";
 import { computeDHash, computeSimilaritySignature } from "./perceptualHash";
 import { detectEyeStatus, classifyEyeStatus } from "./eyeStatus";
@@ -17,6 +18,8 @@ import {
   type PhotoMetadata,
 } from "./exifMetadata";
 import { extractEmbeddedPreview } from "./embeddedPreview";
+import { isRawFileName } from "../photoFormats";
+import { decodeRawImage, orientBitmap } from "../raw/decodeImage";
 import { computeExposure } from "./exposure";
 import { computeColorHistogram } from "./colorHistogram";
 import type { TimestampSource } from "./sceneGrouping";
@@ -34,6 +37,8 @@ export interface SceneSignals {
   timestampSource: TimestampSource;
   /** Thông số chụp từ EXIF (tiêu cự, khẩu độ, tốc độ, ISO) — hiển thị/tham khảo. */
   exif: Pick<PhotoMetadata, "focalLengthMm" | "fNumber" | "exposureTimeS" | "iso">;
+  /** Máy ảnh + ống kính — gom ảnh theo thân máy để đồng bộ giờ nhiều máy (cameraSync.ts). */
+  camera: Pick<PhotoMetadata, "cameraMake" | "cameraModel" | "cameraSerial" | "lensModel">;
   /** Histogram màu RGB 64 bin, đã chuẩn hoá — dùng phát hiện đổi khung hình lớn. */
   histogram: number[];
   /** Ảnh xám 16x16 chuẩn hoá (perceptualHash.ts) — so bố cục khi gom burst. Rỗng nếu lỗi. */
@@ -91,42 +96,7 @@ export interface CullingPipelineOptions {
   minEmbeddedPreviewEdgePx?: number;
 }
 
-/**
- * Vẽ lại ảnh đã decode vào canvas nhỏ hơn (giữ tỉ lệ khung), đồng thời xoay/lật theo EXIF
- * Orientation (1-8) nếu cần — dùng cho preview nhúng trong RAW, vốn là JPEG trần không mang
- * Orientation nên trình duyệt không tự xoay. Phép biến đổi theo bảng chuẩn EXIF (giống
- * blueimp-load-image). Orientation 1 (mặc định) = chỉ thu nhỏ.
- */
-export function scaledCanvas(
-  source: CanvasImageSource & { width: number; height: number },
-  maxEdgePx: number,
-  orientation = 1
-): { canvas: OffscreenCanvas; width: number; height: number } {
-  const longEdge = Math.max(source.width, source.height);
-  const scale = Math.min(1, maxEdgePx / longEdge);
-  const drawWidth = Math.max(1, Math.round(source.width * scale));
-  const drawHeight = Math.max(1, Math.round(source.height * scale));
-  const swapsAxes = orientation >= 5 && orientation <= 8;
-  const width = swapsAxes ? drawHeight : drawWidth;
-  const height = swapsAxes ? drawWidth : drawHeight;
-
-  const canvas = new OffscreenCanvas(width, height);
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) throw new Error("Không tạo được canvas context");
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  switch (orientation) {
-    case 2: ctx.transform(-1, 0, 0, 1, drawWidth, 0); break;
-    case 3: ctx.transform(-1, 0, 0, -1, drawWidth, drawHeight); break;
-    case 4: ctx.transform(1, 0, 0, -1, 0, drawHeight); break;
-    case 5: ctx.transform(0, 1, 1, 0, 0, 0); break;
-    case 6: ctx.transform(0, 1, -1, 0, drawHeight, 0); break;
-    case 7: ctx.transform(0, -1, -1, 0, drawHeight, drawWidth); break;
-    case 8: ctx.transform(0, -1, 1, 0, 0, drawWidth); break;
-  }
-  ctx.drawImage(source, 0, 0, drawWidth, drawHeight);
-  return { canvas, width, height };
-}
+export { scaledCanvas } from "./scaledCanvas";
 
 interface DecodedSource {
   bitmap: ImageBitmap;
@@ -152,6 +122,17 @@ async function decodeSource(
 ): Promise<DecodedSource> {
   const jpegHeader = await readFileHeader(file).catch(() => new Uint8Array());
   let metadata = parseMetadataFromHeader(jpegHeader);
+
+  // RAW-only (không có JPG đi kèm): file chính là RAW — preview nhúng, thiếu thì giải mã RAW.
+  if (isRawFileName(file.name)) {
+    const decoded = await decodeRawImage(file, metadata, { minLongEdgePx: minEmbeddedPreviewEdgePx });
+    return {
+      bitmap: decoded.bitmap,
+      pendingOrientation: decoded.pendingOrientation,
+      metadata,
+      usedEmbeddedPreview: decoded.sourceKind === "raw_preview",
+    };
+  }
 
   if (rawFile) {
     const [preview, rawMetadata] = await Promise.all([
@@ -287,7 +268,14 @@ export async function processOneImage(
     thresholds: options.eyeThresholds,
     detector: faceDetector,
     // createImageBitmap mặc định tự xoay theo EXIF JPEG -> cùng khung hình với eyeScaled.
-    loadFullResolution: () => createImageBitmap(file),
+    // RAW-only: preview nhúng lớn nhất (đã xoay) — không gọi LibRaw ở bước dò lại mặt nhỏ.
+    loadFullResolution: isRawFileName(file.name)
+      ? () =>
+          decodeRawImage(file, source.metadata, {
+            minLongEdgePx: Number.MAX_SAFE_INTEGER,
+            allowLibRaw: false,
+          }).then(orientBitmap)
+      : () => createImageBitmap(file),
   });
   const eyeMs = performance.now() - eyeStart;
 
@@ -327,6 +315,12 @@ export async function processOneImage(
         fNumber: metadata.fNumber,
         exposureTimeS: metadata.exposureTimeS,
         iso: metadata.iso,
+      },
+      camera: {
+        cameraMake: metadata.cameraMake,
+        cameraModel: metadata.cameraModel,
+        cameraSerial: metadata.cameraSerial,
+        lensModel: metadata.lensModel,
       },
       histogram,
       signature,

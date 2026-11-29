@@ -1,6 +1,7 @@
 const path = require("node:path");
 const bcrypt = require("bcryptjs");
 const albumModel = require("../models/albumModel");
+const { ALBUM_TYPES, sanitizePermissionOverrides } = require("../services/clientPermissions");
 const photoModel = require("../models/photoModel");
 const { requeueAlbumFaceIndex } = require("../services/faceIndexQueue");
 const {
@@ -24,7 +25,53 @@ const ALLOWED_UPDATE_FIELDS = new Set([
   // (chỉ set được qua uploadZip() bên dưới, phải đi kèm 1 file .zip thật upload lên Drive).
   "download_zip_unlocked",
   "cover_photo_id",
+  "storage_policy",
+  // Sprint 4 — loại album, quyền khách, chọn cá nhân/nhóm, lời chào.
+  "album_type",
+  "client_permissions",
+  "selection_mode",
+  "welcome_message",
 ]);
+
+function badAlbumField(message, code) {
+  const error = new Error(message);
+  error.statusCode = 400;
+  error.code = code;
+  return error;
+}
+
+function validateAlbumType(value) {
+  if (!ALBUM_TYPES.includes(value)) throw badAlbumField("album_type phải là proofing, delivery hoặc event", "INVALID_ALBUM_TYPE");
+  return value;
+}
+
+function validateSelectionMode(value) {
+  if (!["individual", "group"].includes(value)) {
+    throw badAlbumField("selection_mode phải là individual hoặc group", "INVALID_SELECTION_MODE");
+  }
+  return value;
+}
+
+function validateWelcomeMessage(value) {
+  if (value === null || value === "") return null;
+  if (typeof value !== "string" || value.trim().length > 1000) {
+    throw badAlbumField("Lời chào tối đa 1000 ký tự", "INVALID_WELCOME_MESSAGE");
+  }
+  return value.trim() || null;
+}
+
+// Sprint 3 — chính sách lưu trữ: preview + thumbnail luôn lưu; thêm file gốc JPG và/hoặc RAW.
+const STORAGE_POLICIES = new Set(["preview_only", "preview_jpg", "preview_raw", "preview_jpg_raw"]);
+
+function validateStoragePolicy(value) {
+  if (!STORAGE_POLICIES.has(value)) {
+    const error = new Error("storage_policy phải là preview_only, preview_jpg, preview_raw hoặc preview_jpg_raw");
+    error.statusCode = 400;
+    error.code = "INVALID_STORAGE_POLICY";
+    throw error;
+  }
+  return value;
+}
 
 function getPhotographerId(req) {
   return req.photographer.photographerId;
@@ -140,6 +187,11 @@ async function create(req, res, next) {
     assertFutureDeadline(selectionDeadline);
     const watermarkEnabled = body.watermark_enabled !== false;
     const isMinorAlbum = body.is_minor_album === true;
+    const storagePolicy = validateStoragePolicy(body.storage_policy ?? "preview_only");
+    const albumType = validateAlbumType(body.album_type ?? "proofing");
+    const clientPermissions = sanitizePermissionOverrides(body.client_permissions);
+    const selectionMode = validateSelectionMode(body.selection_mode ?? "individual");
+    const welcomeMessage = validateWelcomeMessage(body.welcome_message ?? null);
     const photographerId = getPhotographerId(req);
 
     driveFolder = await createAlbumFolder(photographerId, name);
@@ -154,6 +206,11 @@ async function create(req, res, next) {
       watermarkEnabled,
       compressionPresetId,
       isMinorAlbum,
+      storagePolicy,
+      albumType,
+      clientPermissions,
+      selectionMode,
+      welcomeMessage,
     });
 
     res.status(201).json({ album });
@@ -220,6 +277,15 @@ async function update(req, res, next) {
     if (fields.compression_preset_id !== undefined) {
       fields.compression_preset_id = validatePreset(fields.compression_preset_id);
     }
+    if (fields.storage_policy !== undefined) {
+      fields.storage_policy = validateStoragePolicy(fields.storage_policy);
+    }
+    if (fields.album_type !== undefined) fields.album_type = validateAlbumType(fields.album_type);
+    if (fields.client_permissions !== undefined) {
+      fields.client_permissions = JSON.stringify(sanitizePermissionOverrides(fields.client_permissions));
+    }
+    if (fields.selection_mode !== undefined) fields.selection_mode = validateSelectionMode(fields.selection_mode);
+    if (fields.welcome_message !== undefined) fields.welcome_message = validateWelcomeMessage(fields.welcome_message);
     for (const key of ["watermark_enabled", "is_minor_album", "is_locked", "download_zip_unlocked"]) {
       if (fields[key] !== undefined) validateBoolean(fields[key], key);
     }

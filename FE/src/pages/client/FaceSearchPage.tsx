@@ -40,7 +40,7 @@ async function compressSelfie(file: File) {
 }
 
 export default function FaceSearchPage() {
-  const { album } = useClientAlbum();
+  const { album, access } = useClientAlbum();
   const albumId = album?.id ?? null;
 
   const [status, setStatus] = useState<ConsentStatus | null>(null);
@@ -66,35 +66,41 @@ export default function FaceSearchPage() {
 
   useEffect(() => {
     if (!albumId) return;
+    const controller = new AbortController();
     api
-      .get<ConsentStatus>(`/api/public/albums/${albumId}/face-search/consent`)
-      .then(({ data }) => setStatus(data))
+      .get<ConsentStatus>(`/api/public/albums/${albumId}/face-search/consent`, { signal: controller.signal })
+      .then(({ data }) => { if (!controller.signal.aborted) setStatus(data); })
       .catch((err) => {
+        if (controller.signal.aborted) return;
         if (isAxiosError(err) && (err.response?.status === 401 || err.response?.status === 403)) {
           return; // ClientAlbumContext lo redirect về trang PIN nếu phiên hết hạn.
         }
         setStatusError(getErrorMessage(err, "Không tải được trạng thái đồng ý"));
       });
+    return () => controller.abort();
   }, [albumId]);
 
   useEffect(() => {
     if (!albumId) return;
+    const controller = new AbortController();
     api
       .get<{
         photos: { id: string; is_selected?: boolean }[];
         selection?: { max_selectable_photos: number | null; completed_at?: string | null };
-      }>(`/api/public/albums/${albumId}/photos`)
+      }>(`/api/public/albums/${albumId}/photos`, { signal: controller.signal })
       .then(({ data }) => {
+        if (controller.signal.aborted) return;
         setTotalPhotoCount(data.photos.length);
         hydrate(
           data.photos.filter((p) => p.is_selected).map((p) => p.id),
-          data.selection?.max_selectable_photos ?? null,
-          data.selection?.completed_at ?? null
+          data.selection?.max_selectable_photos,
+          data.selection?.completed_at
         );
       })
       .catch(() => {
         // Không chặn tìm ảnh nếu riêng số đếm tổng ảnh lỗi tải.
       });
+    return () => controller.abort();
   }, [albumId, hydrate]);
 
   async function handleAgree() {
@@ -170,6 +176,19 @@ export default function FaceSearchPage() {
     () => (results ? [...results].sort((a, b) => b.similarity - a.similarity) : null),
     [results]
   );
+
+  // Sprint 4 — PTG tắt tìm bằng khuôn mặt cho album / link mời này (album vị thành niên có
+  // thông báo riêng bên dưới).
+  if (access.permissions.face_search_configured === false) {
+    return (
+      <div className="rounded-lg border border-white/10 bg-zinc-900 p-6">
+        <h1 className="text-lg font-semibold text-zinc-100">Tìm ảnh bằng khuôn mặt không được bật</h1>
+        <p className="mt-2 text-sm text-zinc-400">
+          Nhiếp ảnh gia không bật tính năng này cho album của bạn. Bạn vẫn xem toàn bộ ảnh ở mục Thư viện.
+        </p>
+      </div>
+    );
+  }
 
   if (statusError) {
     return (

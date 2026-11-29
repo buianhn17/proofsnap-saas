@@ -6,3 +6,9 @@ npm-debug.log
 
 # Tai lieu bao cao do an (khong dua len repo)
 _report_lensproof/
+
+# Security & Testing sprint — kết quả kiểm thử e2e (sinh ra khi chạy)
+e2e/results/
+e2e/test-results/
+e2e/.seed.json
+raw-corpus/

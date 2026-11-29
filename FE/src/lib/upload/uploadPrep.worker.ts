@@ -1,5 +1,9 @@
 // Chuẩn bị 1 ảnh trước khi upload, chạy trong Web Worker (pool ở uploadPrepClient.ts):
-//   1. Nén theo preset của album (cạnh dài + chất lượng JPEG), giữ EXIF của file gốc.
+//   0. SHA-256 của file gốc (chống trùng ở BE) + đọc EXIF (giờ chụp, máy ảnh, ống kính).
+//      File gốc là RAW (ảnh RAW-only): lấy ảnh từ preview nhúng / giải mã RAW
+//      (lib/raw/decodeImage.ts). File gốc KHÔNG được upload và không bị sửa.
+//   1. Nén theo preset của album (cạnh dài + chất lượng JPEG), giữ EXIF của file gốc; tạo
+//      thêm thumbnail ~480px để BE lưu thành file riêng.
 //   2. Đọc giờ chụp từ EXIF — album sắp ảnh theo giờ chụp.
 //   3. Cắt vùng quanh từng khuôn mặt từ ẢNH GỐC full-res cho AI Face Search: ảnh nén 2560px
 //      của 1 ảnh tập thể cả lớp chỉ còn mặt ~23px, quá nhỏ để trích embedding, còn ở ảnh gốc
@@ -14,6 +18,8 @@ import { parseMetadataFromHeader, readFileHeader } from "../culling/exifMetadata
 import { detectFaces, getFaceDetector } from "../culling/faceDetector";
 import type { NormalizedFaceBox } from "../culling/types";
 import { exifForRedrawnImage, findExifSegment, insertExifSegment } from "./jpegExif";
+import { isRawFileName } from "../photoFormats";
+import { decodeRawImage, orientBitmap, type SourceKind } from "../raw/decodeImage";
 import type {
   FaceCropRegion,
   PreparedUpload,
@@ -39,6 +45,14 @@ const CROP_MAX_PX = 320;
 const CROP_JPEG_QUALITY = 0.92;
 // Khớp MAX_FACE_CROPS ở BE (routes/photos.js).
 const MAX_FACE_CROPS = 150;
+// Khớp SIZE_PRESETS.thumb của BE (thumbnailService.js).
+const THUMBNAIL_MAX_EDGE_PX = 480;
+const THUMBNAIL_JPEG_QUALITY = 75;
+
+async function sha256Hex(file: Blob): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 interface FaceRect {
   cx: number;
@@ -115,15 +129,29 @@ async function cropFaces(bitmap: ImageBitmap, faces: FaceRect[]) {
 }
 
 async function prepare(request: PrepareUploadRequest): Promise<PreparedUpload> {
+  // Checksum trước khi giải mã: buffer cả file (RAW 30-80MB) được giải phóng trước khi bitmap
+  // full-res chiếm bộ nhớ.
+  const checksum = await sha256Hex(request.file);
   const header = await readFileHeader(request.file);
   const metadata = parseMetadataFromHeader(header);
-  // Giải mã full-res (đã xoay theo EXIF) — dùng chung cho bản nén và các vùng cắt khuôn mặt.
-  const bitmap = await createImageBitmap(request.file);
+  // Giải mã full-res (đã xoay theo EXIF) — dùng chung cho bản nén, thumbnail và vùng cắt mặt.
+  let bitmap: ImageBitmap;
+  let sourceKind: SourceKind;
+  if (isRawFileName(request.file.name)) {
+    const decoded = await decodeRawImage(request.file, metadata, { minLongEdgePx: request.maxLongEdgePx });
+    bitmap = orientBitmap(decoded);
+    sourceKind = decoded.sourceKind;
+  } else {
+    bitmap = await createImageBitmap(request.file);
+    sourceKind = "jpeg";
+  }
   try {
     const resized = await encodeResized(bitmap, request.maxLongEdgePx, request.jpegQuality);
-    const exif = findExifSegment(header);
+    // EXIF chỉ chép được từ file JPG; ảnh từ RAW lưu metadata ở BE (photos.camera_* ...).
+    const exif = sourceKind === "jpeg" ? findExifSegment(header) : null;
     const patchedExif = exif ? exifForRedrawnImage(exif) : null;
     const blob = patchedExif ? await insertExifSegment(resized.blob, patchedExif) : resized.blob;
+    const thumbnail = await encodeResized(bitmap, THUMBNAIL_MAX_EDGE_PX, THUMBNAIL_JPEG_QUALITY);
 
     const faces = await findFaces(bitmap, request.faceBoxes).catch((err: unknown) => {
       console.warn("Không dò được khuôn mặt để cắt cho Face Search:", err);
@@ -133,10 +161,23 @@ async function prepare(request: PrepareUploadRequest): Promise<PreparedUpload> {
 
     return {
       blob,
+      thumbnailBlob: thumbnail.blob,
       width: resized.width,
       height: resized.height,
       capturedAt:
         metadata.capturedAtMs !== null ? new Date(metadata.capturedAtMs).toISOString() : null,
+      checksum,
+      sourceKind,
+      exif: {
+        cameraMake: metadata.cameraMake,
+        cameraModel: metadata.cameraModel,
+        cameraSerial: metadata.cameraSerial,
+        lensModel: metadata.lensModel,
+        focalLengthMm: metadata.focalLengthMm,
+        fNumber: metadata.fNumber,
+        exposureTimeS: metadata.exposureTimeS,
+        iso: metadata.iso,
+      },
       faceCrops: cropped?.crops ?? [],
       faceCropRegions: cropped?.regions ?? [],
       faceCropsProvided: cropped !== null,

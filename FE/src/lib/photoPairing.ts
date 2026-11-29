@@ -2,7 +2,7 @@
 // khác đuôi mở rộng). File không tìm được cặp (chỉ RAW hoặc chỉ JPG) được liệt kê
 // riêng để PTG biết mà xử lý (ví dụ export thiếu, hoặc ảnh chỉ chụp JPG).
 
-import type { LocalPhotoFile } from "./localFolderImport";
+import type { LocalPhotoFile } from "./localPhotoFile";
 
 export interface PhotoPair {
   /** Tên file gốc không kèm đuôi mở rộng (ví dụ "IMG_0001"). */
@@ -44,6 +44,7 @@ export function pairLocalPhotoFiles(
 ): PairLocalPhotosResult {
   const rawByKey = new Map<string, LocalPhotoFile>();
   const jpgByKey = new Map<string, LocalPhotoFile>();
+  const ambiguous = { raw: new Set<string>(), jpg: new Set<string>() };
   const unmatchedRaw: LocalPhotoFile[] = [];
   const unmatchedJpg: LocalPhotoFile[] = [];
 
@@ -52,11 +53,19 @@ export function pairLocalPhotoFiles(
     const key = `${dirPath}/${baseName}`;
     const byKey = file.kind === "raw" ? rawByKey : jpgByKey;
 
+    const unmatched = file.kind === "raw" ? unmatchedRaw : unmatchedJpg;
+    const ambiguousKeys = ambiguous[file.kind];
+    if (ambiguousKeys.has(key)) {
+      unmatched.push(file);
+      continue;
+    }
+
     const existing = byKey.get(key);
     if (existing) {
       // Trùng key cùng loại (ví dụ 2 file RAW khác đuôi cùng tên) — không ghi đè,
       // coi cả hai là file lẻ để không âm thầm mất dữ liệu.
-      (file.kind === "raw" ? unmatchedRaw : unmatchedJpg).push(existing, file);
+      unmatched.push(existing, file);
+      ambiguousKeys.add(key);
       byKey.delete(key);
       continue;
     }
@@ -83,4 +92,54 @@ export function pairLocalPhotoFiles(
   unmatchedJpg.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 
   return { pairs, unmatchedRaw, unmatchedJpg };
+}
+/**
+ * 1 ảnh đưa vào Cull/upload. `primary` là file dùng để phân tích + làm khoá định danh trong
+ * UI: JPG nếu có (cặp RAW+JPG hoặc chỉ JPG), còn ảnh chỉ chụp RAW (RAW-only) thì chính file
+ * RAW — preview lấy từ JPEG nhúng trong RAW, thiếu thì giải mã RAW (lib/raw/decodeImage.ts).
+ */
+export interface ImportItem {
+  primary: LocalPhotoFile;
+  jpg: LocalPhotoFile | null;
+  raw: LocalPhotoFile | null;
+}
+
+export interface ImportSummary {
+  total: number;
+  pairs: number;
+  jpgOnly: number;
+  rawOnly: number;
+  /** Số file theo đuôi (cr3, nef, jpg...) — hiển thị cho PTG kiểm tra đủ thẻ nhớ chưa. */
+  byExtension: Record<string, number>;
+}
+
+/** Ghép kết quả pairing thành danh sách ảnh, sắp theo đường dẫn file chính. */
+export function buildImportItems(pairing: PairLocalPhotosResult): ImportItem[] {
+  const items: ImportItem[] = [
+    ...pairing.pairs.map((pair) => ({ primary: pair.jpg, jpg: pair.jpg, raw: pair.raw })),
+    ...pairing.unmatchedJpg.map((jpg) => ({ primary: jpg, jpg, raw: null })),
+    ...pairing.unmatchedRaw.map((raw) => ({ primary: raw, jpg: null, raw })),
+  ];
+  items.sort((a, b) => a.primary.relativePath.localeCompare(b.primary.relativePath));
+  return items;
+}
+
+export function summarizeImport(pairing: PairLocalPhotosResult): ImportSummary {
+  const byExtension: Record<string, number> = {};
+  const count = (file: LocalPhotoFile) => {
+    byExtension[file.extension] = (byExtension[file.extension] ?? 0) + 1;
+  };
+  for (const pair of pairing.pairs) {
+    count(pair.raw);
+    count(pair.jpg);
+  }
+  pairing.unmatchedJpg.forEach(count);
+  pairing.unmatchedRaw.forEach(count);
+  return {
+    total: pairing.pairs.length + pairing.unmatchedJpg.length + pairing.unmatchedRaw.length,
+    pairs: pairing.pairs.length,
+    jpgOnly: pairing.unmatchedJpg.length,
+    rawOnly: pairing.unmatchedRaw.length,
+    byExtension,
+  };
 }

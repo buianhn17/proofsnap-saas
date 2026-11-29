@@ -7,6 +7,8 @@ import { getErrorMessage } from "../../lib/errors";
 import { useAuth } from "../../contexts/auth";
 import { COMPRESSION_PRESETS } from "../../lib/compressionPresets";
 import type { AlbumDefaults, PhotographerSettings } from "../../lib/types";
+import { formatBytes } from "../../lib/storagePolicy";
+import BrandingSettings from "../../components/BrandingSettings";
 import { initials } from "../../lib/formatTime";
 import { IconTile, ListRow, ListSection } from "../../components/ios/GroupedList";
 import Toggle from "../../components/ios/Toggle";
@@ -14,9 +16,55 @@ import ActionSheet from "../../components/ios/ActionSheet";
 import UnsavedChangesGuard from "../../components/UnsavedChangesGuard";
 import { CloudIcon, ExternalLinkIcon, LogOutIcon, ShieldCheckIcon, SlidersIcon } from "../../components/Icons";
 
+interface DriveQuota {
+  limit_bytes: number | null;
+  usage_bytes: number;
+  usage_in_trash_bytes: number | null;
+  free_bytes: number | null;
+}
+
 interface DriveStatus {
   connected: boolean;
   rootFolder: { id: string; name: string; webViewLink?: string; trashed?: boolean } | null;
+  /** Sprint 3 — null nếu không đọc được dung lượng. */
+  quota?: DriveQuota | null;
+}
+
+/** Sprint 3 — thanh dung lượng Google Drive, cảnh báo khi sắp đầy. */
+function DriveQuotaRow({ quota }: { quota: DriveQuota }) {
+  if (quota.limit_bytes === null) {
+    return (
+      <ListRow
+        icon={<IconTile color="bg-emerald-600"><CloudIcon size={17} /></IconTile>}
+        title="Dung lượng"
+        value={`Đã dùng ${formatBytes(quota.usage_bytes)} · không giới hạn`}
+      />
+    );
+  }
+  const ratio = quota.limit_bytes > 0 ? quota.usage_bytes / quota.limit_bytes : 0;
+  const tone = ratio >= 0.95 ? "bg-red-500" : ratio >= 0.85 ? "bg-amber-400" : "bg-sky-500";
+  return (
+    <li className="px-4 py-3 text-[15px]">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-zinc-100">Dung lượng Drive</span>
+        <span className="tabular-nums text-zinc-400">
+          {formatBytes(quota.usage_bytes)} / {formatBytes(quota.limit_bytes)}
+        </span>
+      </div>
+      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/10" role="meter" aria-valuenow={Math.round(ratio * 100)} aria-valuemin={0} aria-valuemax={100} aria-label="Dung lượng Drive đã dùng">
+        <div className={`h-full rounded-full ${tone}`} style={{ width: `${Math.min(100, ratio * 100)}%` }} />
+      </div>
+      <p className={`mt-1.5 text-xs ${ratio >= 0.85 ? "text-amber-300" : "text-zinc-500"}`}>
+        Còn trống {formatBytes(quota.free_bytes)}
+        {ratio >= 0.95
+          ? " — sắp đầy: upload sẽ dừng khi hết chỗ."
+          : ratio >= 0.85
+            ? " — nên dọn bớt trước khi tải album lớn."
+            : ""}
+        {quota.usage_in_trash_bytes ? ` Thùng rác đang chiếm ${formatBytes(quota.usage_in_trash_bytes)}.` : ""}
+      </p>
+    </li>
+  );
 }
 
 type DriveState =
@@ -50,6 +98,7 @@ export default function SettingsPage() {
   const [drive, setDrive] = useState<DriveState>({ kind: "loading" });
   const [isSettingUpDrive, setIsSettingUpDrive] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [confirmLogoutAll, setConfirmLogoutAll] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -114,7 +163,10 @@ export default function SettingsPage() {
     setIsSettingUpDrive(true);
     try {
       const { data } = await api.post<DriveStatus>("/api/drive/setup");
-      setDrive({ kind: "ok", status: { connected: true, rootFolder: data.rootFolder } });
+      setDrive((prev) => ({
+        kind: "ok",
+        status: { connected: true, rootFolder: data.rootFolder, quota: prev.kind === "ok" ? prev.status.quota : null },
+      }));
     } catch (err) {
       setDrive({ kind: "error", message: "Không khởi tạo được thư mục trên Drive", detail: getErrorMessage(err, "") });
     } finally {
@@ -125,6 +177,16 @@ export default function SettingsPage() {
   async function handleLogout() {
     await logout();
     navigate("/admin/login", { replace: true });
+  }
+
+  // Security sprint — mọi phiên cũ (máy khác, trình duyệt khác) hết hiệu lực ngay.
+  async function handleLogoutAll() {
+    try {
+      await api.post("/api/auth/logout-all");
+    } finally {
+      await logout().catch(() => {});
+      navigate("/admin/login", { replace: true });
+    }
   }
 
   const savedDefaults = settings?.settings ?? {};
@@ -188,6 +250,15 @@ export default function SettingsPage() {
           </ListSection>
 
           <ListSection
+            title="Thương hiệu trên trang của khách"
+            footer="Tên, logo và màu nhấn hiện ở trang nhập PIN, link mời và thư viện ảnh của khách."
+          >
+            <li>
+              <BrandingSettings />
+            </li>
+          </ListSection>
+
+          <ListSection
             title="Lưu trữ"
             footer="Ảnh JPG đã nén được lưu trên Google Drive của chính bạn. Khách không bao giờ truy cập Drive trực tiếp — mọi ảnh đi qua máy chủ để vẽ watermark."
           >
@@ -202,6 +273,7 @@ export default function SettingsPage() {
                 value={<span className="text-emerald-400">Đã kết nối</span>}
               />
             )}
+            {drive.kind === "ok" && drive.status.quota && <DriveQuotaRow quota={drive.status.quota} />}
             {drive.kind === "ok" && drive.status.rootFolder?.webViewLink && (
               <li>
                 <a
@@ -340,6 +412,14 @@ export default function SettingsPage() {
               chevron={false}
               onClick={() => setConfirmLogout(true)}
             />
+            <ListRow
+              icon={<IconTile color="bg-rose-800"><LogOutIcon size={16} /></IconTile>}
+              title="Đăng xuất mọi thiết bị"
+              subtitle="Dùng khi nghi ngờ lộ phiên đăng nhập"
+              destructive
+              chevron={false}
+              onClick={() => setConfirmLogoutAll(true)}
+            />
           </ListSection>
 
           <p className="pb-4 text-center text-xs text-zinc-600">LensProof Studio · tham gia {new Date(settings.created_at).toLocaleDateString("vi-VN")}</p>
@@ -353,6 +433,13 @@ export default function SettingsPage() {
         title="Đăng xuất khỏi LensProof?"
         message="Album và ảnh trên Google Drive của bạn không bị ảnh hưởng."
         actions={[{ label: "Đăng xuất", tone: "destructive", onSelect: () => void handleLogout() }]}
+      />
+      <ActionSheet
+        open={confirmLogoutAll}
+        onClose={() => setConfirmLogoutAll(false)}
+        title="Đăng xuất khỏi mọi thiết bị?"
+        message="Mọi trình duyệt đang đăng nhập tài khoản này (kể cả máy này) phải đăng nhập lại."
+        actions={[{ label: "Đăng xuất mọi thiết bị", tone: "destructive", onSelect: () => void handleLogoutAll() }]}
       />
     </div>
   );

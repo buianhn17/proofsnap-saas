@@ -24,6 +24,13 @@ export interface PhotoMetadata {
   fNumber: number | null;
   exposureTimeS: number | null;
   iso: number | null;
+  /** Máy ảnh + ống kính — gom ảnh theo thân máy để đồng bộ giờ nhiều máy (lib/cameraSync.ts). */
+  cameraMake: string | null;
+  cameraModel: string | null;
+  /** EXIF BodySerialNumber — phân biệt 2 thân máy cùng model. Một số hãng (Sony) chỉ ghi
+   * serial trong MakerNote mã hoá: khi đó null và 2 máy cùng model bị gom chung 1 nhóm. */
+  cameraSerial: string | null;
+  lensModel: string | null;
 }
 
 export const EMPTY_METADATA: PhotoMetadata = {
@@ -34,9 +41,15 @@ export const EMPTY_METADATA: PhotoMetadata = {
   fNumber: null,
   exposureTimeS: null,
   iso: null,
+  cameraMake: null,
+  cameraModel: null,
+  cameraSerial: null,
+  lensModel: null,
 };
 
 // Tag EXIF/TIFF dùng tới.
+const TAG_MAKE = 0x010f;
+const TAG_MODEL = 0x0110;
 const TAG_ORIENTATION = 0x0112;
 const TAG_DATETIME = 0x0132;
 const TAG_EXIF_IFD = 0x8769;
@@ -46,6 +59,18 @@ const TAG_ISO = 0x8827;
 const TAG_DATETIME_ORIGINAL = 0x9003;
 const TAG_SUBSEC_TIME_ORIGINAL = 0x9291;
 const TAG_FOCAL_LENGTH = 0x920a;
+const TAG_BODY_SERIAL_NUMBER = 0xa431;
+const TAG_LENS_MODEL = 0xa434;
+// Giới hạn độ dài chuỗi đọc ra — tag ASCII hỏng có thể khai count rất lớn.
+const MAX_TEXT_LENGTH = 120;
+
+/** Chuỗi ASCII của tag, bỏ khoảng trắng thừa/ký tự điều khiển; rỗng -> null. */
+function cleanText(value: string | null): string | null {
+  if (!value) return null;
+  // eslint-disable-next-line no-control-regex
+  const text = value.replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, MAX_TEXT_LENGTH) : null;
+}
 
 export interface JpegHeaderInfo {
   width: number;
@@ -124,6 +149,8 @@ function parseSubSecondMs(value: string | null): number | null {
   return Number(`0.${digits}`) * 1000;
 }
 
+const TAG_PANASONIC_ISO = 0x0017;
+
 /** Đọc các tag cần thiết từ IFD0 (+ Exif SubIFD nếu IFD0 trỏ tới). `exifIfdReader` cho phép
  * CR3 truyền 1 TIFF riêng chứa Exif IFD (box CMT2) thay vì con trỏ 0x8769. */
 function readFromTiff(
@@ -137,6 +164,8 @@ function readFromTiff(
   let exifIfd = exifIfdReader?.readIfd(exifIfdReader.firstIfdOffset)?.entries;
 
   if (ifd0Reader && ifd0) {
+    result.cameraMake = cleanText(ifd0Reader.string(ifd0.get(TAG_MAKE)));
+    result.cameraModel = cleanText(ifd0Reader.string(ifd0.get(TAG_MODEL)));
     const orientation = ifd0Reader.number(ifd0.get(TAG_ORIENTATION));
     if (orientation !== null && orientation >= 1 && orientation <= 8) {
       result.orientation = orientation;
@@ -164,6 +193,13 @@ function readFromTiff(
     result.fNumber = exifReader.number(exifIfd.get(TAG_F_NUMBER));
     result.exposureTimeS = exifReader.number(exifIfd.get(TAG_EXPOSURE_TIME));
     result.iso = exifReader.number(exifIfd.get(TAG_ISO));
+    result.cameraSerial = cleanText(exifReader.string(exifIfd.get(TAG_BODY_SERIAL_NUMBER)));
+    result.lensModel = cleanText(exifReader.string(exifIfd.get(TAG_LENS_MODEL)));
+  }
+  // Panasonic RW2: không ghi ISOSpeedRatings ở Exif IFD mà ở thẻ riêng 0x0017 của IFD0
+  // (phát hiện khi kiểm thử trên RAW thật DC-S5 / DC-GH5).
+  if (result.iso === null && ifd0Reader && ifd0 && /panasonic/i.test(result.cameraMake ?? "")) {
+    result.iso = ifd0Reader.number(ifd0.get(TAG_PANASONIC_ISO));
   }
   // Thiếu DateTimeOriginal — thử DateTime (thời điểm ghi file) ở IFD0.
   if (capturedAtMs === null && ifd0Reader && ifd0) {

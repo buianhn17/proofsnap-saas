@@ -11,6 +11,7 @@ const redis = require("../config/redis");
 const { applyWatermark } = require("../services/watermarkService");
 const {
   resolveSizePreset,
+  sourceFileIdForSize,
   resizeToLongEdge,
   DOWNLOAD_OPTIMIZED_PRESET,
 } = require("../services/thumbnailService");
@@ -18,6 +19,12 @@ const { downloadFileStream, downloadFileBuffer } = require("../services/googleDr
 const { detectFaces, largestFace } = require("../services/arcfaceService");
 const { streamPhotosAsZip } = require("../services/zipStreamService");
 const { setImageResourcePolicy } = require("../utils/imageHeaders");
+const gallery = require("./clientGalleryController");
+const { pinVersion } = require("../services/clientIdentity");
+const { isJpeg: isJpegBuffer } = require("../utils/fileSignatures");
+const deliveryModel = require("../models/deliveryModel");
+const privacyModel = require("../models/privacyModel");
+const selectionGroupModel = require("../models/selectionGroupModel");
 
 const WATERMARK_CACHE_TTL_SECONDS = 60 * 60 * 24;
 
@@ -159,6 +166,8 @@ async function verifyPin(req, res, next) {
         albumId: album.id,
         clientName: identity.name,
         clientPhone: identity.phone,
+        // Security sprint — PTG đổi/tắt PIN thì phiên này hết hiệu lực ngay.
+        pv: pinVersion(album),
       },
       process.env.JWT_SECRET,
       { expiresIn: "12h" }
@@ -172,12 +181,6 @@ async function verifyPin(req, res, next) {
   } catch (error) {
     next(error);
   }
-}
-
-// Khách hiện tại (chỉ đọc, KHÔNG tạo mới) — null nếu khách chưa từng tương tác trong album.
-async function findCurrentClient(req, albumId) {
-  const clientAccount = await clientModel.findClientAccountByPhone(req.client.clientPhone);
-  return clientAccount ? clientModel.findClient({ albumId, clientAccountId: clientAccount.id }) : null;
 }
 
 function sendSelectionCompleted(res, completion) {
@@ -194,11 +197,13 @@ async function getAlbum(req, res, next) {
     if (!album || album.status !== "active") {
       return res.status(404).json({ error: "ALBUM_NOT_FOUND", message: "Không tìm thấy album" });
     }
-    const client = await findCurrentClient(req, album.id);
-    const completion = client ? await clientModel.findCompletion(client.id) : null;
+    const { client, groupId } = await gallery.currentClientAndGroup(req);
+    const completion = client || groupId ? await clientModel.findCompletion(client?.id ?? null, groupId) : null;
     res.json({
       album: publicAlbum(album),
       client: { name: req.client.clientName, phone: req.client.clientPhone },
+      // Sprint 4 — quyền hiệu lực, loại album, nhóm chọn ảnh của khách này.
+      access: await gallery.describeAccess(req),
       // Mục 5.2 — khách đã xác nhận hoàn tất chọn ảnh chưa (null = đang chọn).
       completion: completion ? { completed_at: completion.completed_at } : null,
       // Bước 2.1 — FE tính lệch giờ máy khách so với server từ trường này, để đồng hồ đếm
@@ -250,15 +255,25 @@ async function listPhotos(req, res, next) {
     );
     // L5 — trạng thái thả tim của CHÍNH khách này (chỉ đọc, không tạo client record), để
     // gallery hiện lại đúng tim + "Đã chọn X / Y ảnh" sau khi tải lại trang/đổi thiết bị.
-    const client = await findCurrentClient(req, albumId);
-    const selectedIds = new Set(client ? await clientModel.listSelectedPhotoIds(client.id) : []);
-    const completion = client ? await clientModel.findCompletion(client.id) : null;
+    // Sprint 4 — chọn theo nhóm: trạng thái tim là của CẢ NHÓM, kèm tên ai đã chọn.
+    const { client, groupId } = await gallery.currentClientAndGroup(req);
+    const selectedIds = new Set(
+      client || groupId ? await clientModel.listSelectedPhotoIds(client?.id ?? null, groupId) : []
+    );
+    const selectors = groupId ? await clientModel.listGroupSelectors(groupId) : null;
+    const completion = client || groupId ? await clientModel.findCompletion(client?.id ?? null, groupId) : null;
+    const group = groupId ? await selectionGroupModel.findById(groupId) : null;
     res.json({
-      photos: publicPhotos.map((photo) => ({ ...photo, is_selected: selectedIds.has(photo.id) })),
+      photos: publicPhotos.map((photo) => ({
+        ...photo,
+        is_selected: selectedIds.has(photo.id),
+        ...(selectors ? { selected_by: selectors.get(photo.id) ?? [] } : {}),
+      })),
       selection: {
         selected_count: selectedIds.size,
-        max_selectable_photos: album.max_selectable_photos ?? null,
+        max_selectable_photos: group?.max_selectable_photos ?? album.max_selectable_photos ?? null,
         completed_at: completion?.completed_at ?? null,
+        ...(group ? { group: { id: group.id, name: group.name } } : {}),
       },
     });
   } catch (error) {
@@ -305,7 +320,10 @@ async function viewPhoto(req, res, next) {
         return res.send(Buffer.from(cached, "base64"));
       }
 
-      const original = await downloadFileBuffer(album.photographer_id, photo.drive_file_id);
+      const original = await downloadFileBuffer(
+        album.photographer_id,
+        sourceFileIdForSize(photo, req.query.size)
+      );
       const resized = await resizeToLongEdge(original, sizePreset.maxEdgePx, sizePreset.quality);
       redis
         .set(cacheKey, resized.toString("base64"), "EX", WATERMARK_CACHE_TTL_SECONDS)
@@ -326,7 +344,10 @@ async function viewPhoto(req, res, next) {
       return res.send(Buffer.from(cached, "base64"));
     }
 
-    let original = await downloadFileBuffer(album.photographer_id, photo.drive_file_id);
+    let original = await downloadFileBuffer(
+      album.photographer_id,
+      sizePreset ? sourceFileIdForSize(photo, req.query.size) : photo.drive_file_id
+    );
     if (sizePreset) {
       // Resize trước rồi mới watermark — nhẹ hơn (composite SVG lên ảnh nhỏ hơn) và tile
       // watermark vẫn đọc được ở kích thước thumbnail/preview.
@@ -365,15 +386,8 @@ async function toggleSelection(req, res, next) {
       return res.status(404).json({ error: "PHOTO_NOT_FOUND", message: "Không tìm thấy ảnh" });
     }
 
-    const clientAccount = await clientModel.findOrCreateClientAccount({
-      name: req.client.clientName,
-      phone: req.client.clientPhone,
-    });
-    const client = await clientModel.findOrCreateClient({
-      albumId,
-      clientAccountId: clientAccount.id,
-    });
-    const completion = await clientModel.findCompletion(client.id);
+    const { client, groupId } = await gallery.ensureClient(req);
+    const completion = await clientModel.findCompletion(client.id, groupId);
     if (completion) return sendSelectionCompleted(res, completion);
 
     try {
@@ -381,6 +395,7 @@ async function toggleSelection(req, res, next) {
         albumId,
         clientId: client.id,
         photoId,
+        groupId,
       });
       res.json({ selected, selected_count: selectedCount, max_selectable_photos: maxSelectable });
     } catch (error) {
@@ -455,16 +470,8 @@ async function createAnnotation(req, res, next) {
 
     const { posXPct, posYPct, pathPct, noteText } = validateAnnotationInput(req.body);
 
-    const clientAccount = await clientModel.findOrCreateClientAccount({
-      name: req.client.clientName,
-      phone: req.client.clientPhone,
-    });
-    const client = await clientModel.findOrCreateClient({
-      albumId,
-      clientAccountId: clientAccount.id,
-    });
-
-    const completion = await clientModel.findCompletion(client.id);
+    const { client, groupId } = await gallery.ensureClient(req);
+    const completion = await clientModel.findCompletion(client.id, groupId);
     if (completion) return sendSelectionCompleted(res, completion);
 
     const annotation = await annotationModel.createAnnotation({
@@ -548,10 +555,11 @@ async function downloadZip(req, res, next) {
       res.setHeader("Content-Disposition", `attachment; filename="${zipFilename}.zip"`);
       stream.on("error", (err) => res.destroy(err));
       stream.pipe(res);
+      void recordFinalDownload(req, album.id, "zip", 0);
       return;
     }
 
-    const photos = await photoModel.listSelectedForAlbum(albumId);
+    const photos = await finalPhotosInScope(req, albumId);
     if (photos.length === 0) {
       return res.status(404).json({
         error: "NO_SELECTED_PHOTOS",
@@ -561,6 +569,7 @@ async function downloadZip(req, res, next) {
 
     res.setHeader("Content-Type", "application/zip");
     res.setHeader("Content-Disposition", `attachment; filename="${zipFilename}.zip"`);
+    void recordFinalDownload(req, album.id, "zip", photos.length);
     await streamPhotosAsZip(res, album.photographer_id, photos);
   } catch (error) {
     next(error);
@@ -590,8 +599,44 @@ async function loadUnlockedAlbumForDownload(req, res) {
   return album;
 }
 
+/**
+ * Sprint 4 — ảnh "hoàn thiện" khách được tải theo phạm vi quyền: "selected" = ảnh CHÍNH khách
+ * (hoặc nhóm của khách) đã chọn — trước đây là ảnh bất kỳ khách nào chọn, khách A tải được
+ * cả ảnh khách B chọn; "all" = cả album.
+ */
+async function finalPhotosInScope(req, albumId) {
+  const scope = req.clientAccess?.permissions?.download_scope ?? "selected";
+  let photoIds = null;
+  if (scope !== "all") {
+    const { client, groupId } = await gallery.currentClientAndGroup(req);
+    photoIds = client || groupId ? await clientModel.listSelectedPhotoIds(client?.id ?? null, groupId) : [];
+    if (photoIds.length === 0) return [];
+  }
+  // Sprint 5 — "final": bản hậu kỳ đã chốt khi bàn giao, ảnh chưa có thì bản preview như cũ.
+  const rows = await photoModel.listForZip(albumId, { kind: "final", photoIds });
+  return rows.map((row) => ({ ...row, drive_file_id: row.zip_drive_file_id }));
+}
+
+/** Sprint 5 — lịch sử bàn giao: ghi lại mỗi lượt khách tải ảnh hoàn thiện (không chặn tải nếu lỗi). */
+async function recordFinalDownload(req, albumId, kind, photoCount) {
+  try {
+    const { client } = await gallery.currentClientAndGroup(req);
+    await deliveryModel.recordDownload({
+      albumId,
+      clientId: client?.id ?? null,
+      clientName: req.client.clientName,
+      kind,
+      photoCount,
+    });
+  } catch (error) {
+    console.error("Không ghi được lịch sử tải ảnh hoàn thiện:", error.message);
+  }
+}
+
 function downloadFilename(photo) {
-  const base = (photo.original_base_filename || photo.id).replace(/[^a-zA-Z0-9 _.-]/g, "_");
+  // Tên lưu trữ duy nhất ("IMG_0001 (2)" khi 2 máy ảnh trùng số) — giữ cả dấu ngoặc.
+  const base = (photo.download_base_filename || photo.original_base_filename || photo.id)
+    .replace(/[^a-zA-Z0-9 _.()-]/g, "_");
   return `${base}.jpg`;
 }
 
@@ -607,7 +652,7 @@ async function listDownloadablePhotos(req, res, next) {
     if (album.zip_drive_file_id) {
       return res.json({ mode: "zip_only", photos: [] });
     }
-    const photos = await photoModel.listSelectedForAlbum(album.id);
+    const photos = await finalPhotosInScope(req, album.id);
     res.json({
       mode: "per_photo",
       photos: photos.map((p) => ({ id: p.id, filename: downloadFilename(p) })),
@@ -632,7 +677,7 @@ async function downloadPhoto(req, res, next) {
       });
     }
 
-    const photo = await photoModel.findSelectedInAlbum(album.id, req.params.photoId);
+    const photo = (await finalPhotosInScope(req, album.id)).find((p) => p.id === req.params.photoId);
     if (!photo) {
       return res.status(404).json({ error: "PHOTO_NOT_FOUND", message: "Không tìm thấy ảnh" });
     }
@@ -659,6 +704,7 @@ async function downloadPhoto(req, res, next) {
       return res.send(resized);
     }
 
+    void recordFinalDownload(req, album.id, "photo", 1);
     const stream = await downloadFileStream(album.photographer_id, photo.drive_file_id);
     stream.on("error", (err) => res.destroy(err));
     stream.pipe(res);
@@ -727,14 +773,7 @@ async function giveFaceSearchConsent(req, res, next) {
       return res.status(404).json({ error: "ALBUM_NOT_FOUND", message: "Không tìm thấy album" });
     }
 
-    const clientAccount = await clientModel.findOrCreateClientAccount({
-      name: req.client.clientName,
-      phone: req.client.clientPhone,
-    });
-    let client = await clientModel.findOrCreateClient({
-      albumId,
-      clientAccountId: clientAccount.id,
-    });
+    let { client } = await gallery.ensureClient(req);
 
     // Bước — khách tự khai độ tuổi ngay trong màn hình xin phép ("Xác nhận độ tuổi"). Ghi
     // nhận TRƯỚC khi kiểm tra effectiveIsMinor bên dưới, để tự khai "Dưới 18 tuổi" chặn được
@@ -751,11 +790,14 @@ async function giveFaceSearchConsent(req, res, next) {
     }
 
     client = await clientModel.setFaceSearchConsent(client.id);
-    // Bằng chứng tuân thủ (mục 9.1) — log MỌI lần xác nhận, kể cả xác nhận lại, kèm IP/UA.
-    await clientModel.recordFaceSearchConsentLog({
+    // Bằng chứng tuân thủ (mục 9.1) — log MỌI lần xác nhận, kể cả xác nhận lại, kèm IP/UA,
+    // phiên bản nội dung đồng ý và tuổi khách tự khai.
+    await privacyModel.recordConsentEvent({
       clientId: client.id,
+      action: "granted",
       ipAddress: req.ip,
       userAgent: req.get("user-agent"),
+      ageDeclaration: req.body?.is_minor === true ? "minor" : req.body?.is_minor === false ? "adult" : null,
     });
 
     res.json({
@@ -788,8 +830,15 @@ async function revokeFaceSearchConsent(req, res, next) {
       ? await clientModel.findClient({ albumId, clientAccountId: clientAccount.id })
       : null;
 
-    if (client) {
+    if (client?.face_search_consent_at) {
       await clientModel.revokeFaceSearchConsent(client.id);
+      // Security sprint — rút đồng ý cũng là bằng chứng cần lưu (trước đây chỉ log lần đồng ý).
+      await privacyModel.recordConsentEvent({
+        clientId: client.id,
+        action: "revoked",
+        ipAddress: req.ip,
+        userAgent: req.get("user-agent"),
+      });
     }
 
     res.json({
@@ -838,6 +887,9 @@ async function searchByFace(req, res, next) {
       });
     }
 
+    if (!isJpegBuffer(req.file.buffer)) {
+      throw invalidAccess("Ảnh selfie phải là file JPG hợp lệ", "INVALID_SELFIE");
+    }
     const faces = await detectFaces(req.file.buffer);
     const bestFace = largestFace(faces);
     if (!bestFace) {
@@ -847,17 +899,28 @@ async function searchByFace(req, res, next) {
       );
     }
 
-    const matches = await photoFaceEmbeddingModel.findMatchingPhotos({
+    // Kiểm tra lại đồng ý + cờ vị thành niên NGAY LÚC so khớp (khách có thể đã rút đồng ý trong
+    // lúc dò mặt) — xem photoFaceEmbeddingModel.searchWithConsentGuard.
+    const search = await photoFaceEmbeddingModel.searchWithConsentGuard({
+      clientId: client.id,
       albumId,
       embedding: bestFace.embedding,
       maxDistance: FACE_MATCH_MAX_DISTANCE,
       limit: FACE_MATCH_LIMIT,
     });
-
-    await clientModel.recordSelfieSearch({
-      clientId: client.id,
-      matchedPhotoCount: matches.length,
-    });
+    if (search.status === "consent_revoked") {
+      return res.status(403).json({
+        error: "CONSENT_REQUIRED",
+        message: "Bạn đã rút lại đồng ý — cần đồng ý lại để dùng tính năng này",
+      });
+    }
+    if (search.status === "minor") {
+      return res.status(403).json({
+        error: "FACE_SEARCH_DISABLED_MINOR",
+        message: "Tính năng Tìm ảnh bằng khuôn mặt không khả dụng cho album này",
+      });
+    }
+    const matches = search.matches;
 
     res.json({
       photos: matches.map((m) => ({
@@ -886,8 +949,8 @@ async function completeSelection(req, res, next) {
     if (!album || album.status !== "active") {
       return res.status(404).json({ error: "ALBUM_NOT_FOUND", message: "Không tìm thấy album" });
     }
-    const client = await findCurrentClient(req, albumId);
-    const selectedIds = client ? await clientModel.listSelectedPhotoIds(client.id) : [];
+    const { client, groupId } = await gallery.currentClientAndGroup(req);
+    const selectedIds = client || groupId ? await clientModel.listSelectedPhotoIds(client?.id ?? null, groupId) : [];
     if (!client || selectedIds.length === 0) {
       return res.status(409).json({
         error: "NO_SELECTION",
@@ -907,8 +970,8 @@ async function completeSelection(req, res, next) {
 
 async function reopenSelection(req, res, next) {
   try {
-    const client = await findCurrentClient(req, req.params.albumId);
-    if (client) await clientModel.reopenCompletion(client.id);
+    const { client, groupId } = await gallery.currentClientAndGroup(req);
+    if (client) await clientModel.reopenCompletion(client.id, groupId);
     res.json({ completion: null });
   } catch (error) {
     next(error);

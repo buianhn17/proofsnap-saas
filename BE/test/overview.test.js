@@ -7,6 +7,7 @@ const { randomUUID } = require("node:crypto");
 const { test, before, after } = require("node:test");
 const jwt = require("jsonwebtoken");
 const request = require("supertest");
+const { deviceCookie } = require("./helpers/clientDevice");
 const { loadEnv } = require("../src/config/env");
 
 loadEnv();
@@ -52,7 +53,7 @@ function clientAgent(albumId, name, phone) {
   const cookie = `client_session_token=${jwt.sign(
     { role: "client", albumId, clientName: name, clientPhone: phone },
     process.env.JWT_SECRET
-  )}`;
+  )}; ${deviceCookie(albumId, phone)}`;
   return {
     get: (url) => request(app).get(url).set("Cookie", cookie),
     post: (url, body) => request(app).post(url).set("Cookie", cookie).send(body ?? {}),

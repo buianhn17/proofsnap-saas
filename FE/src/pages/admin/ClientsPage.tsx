@@ -263,6 +263,17 @@ function ClientDetailSheet({
   const searchString = filenames.join(" OR ");
   const dirty = client !== null && (payment !== client.payment_status || note.trim() !== (client.payment_note ?? ""));
 
+  const [deviceReset, setDeviceReset] = useState(false);
+  async function resetDevice() {
+    if (!clientId) return;
+    try {
+      await api.post(`/api/clients/${clientId}/reset-device`);
+      setDeviceReset(true);
+    } catch (err) {
+      setError(getErrorMessage(err, "Không cho phép được thiết bị mới"));
+    }
+  }
+
   async function save() {
     if (!client) return;
     setIsSaving(true);
@@ -410,6 +421,21 @@ function ClientDetailSheet({
                 LensProof không thu tiền hộ — đây là sổ ghi chép riêng của bạn, khách không nhìn thấy.
               </p>
             </div>
+          </section>
+
+          {/* Security sprint — khách đổi điện thoại / xoá cookie: cho phép thiết bị mới. */}
+          <section className="rounded-xl bg-zinc-900/80 p-3 text-sm">
+            <p className="text-zinc-300">Khách báo không chọn được ảnh trên điện thoại mới?</p>
+            <p className="mt-0.5 text-xs text-zinc-500">
+              Mỗi SĐT gắn với thiết bị đầu tiên dùng nó, để người khác biết SĐT không xem/sửa được lựa chọn của khách.
+            </p>
+            <button
+              type="button"
+              onClick={() => void resetDevice()}
+              className="mt-2 h-10 rounded-[10px] border border-white/10 px-3 text-sm font-medium text-zinc-100 hover:bg-white/10"
+            >
+              {deviceReset ? "Đã cho phép — khách mở lại album là được" : "Cho phép thiết bị mới"}
+            </button>
           </section>
 
           <Link

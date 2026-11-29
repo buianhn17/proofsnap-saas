@@ -8,6 +8,7 @@ import {
   RAW_EXTENSIONS,
   getExtension,
   isFileSystemAccessSupported,
+  QUARANTINE_FOLDER_NAME,
 } from "./localFolderImport";
 import type { LocalPhotoFile } from "./localPhotoFile";
 
@@ -41,6 +42,8 @@ async function walk(
     // File/thư mục ẩn hệ thống (.DS_Store, @eaDir của NAS…)
     if (name.startsWith(".") || name.startsWith("@")) continue;
     const path = parentPath ? `${parentPath}/${name}` : name;
+    // Thư mục ảnh đã loại (localFileActions.ts) — không tính vào bài nộp.
+    if (handle.kind === "directory" && !parentPath && name === QUARANTINE_FOLDER_NAME) continue;
     if (handle.kind === "directory") {
       await walk(handle as FileSystemDirectoryHandle, path, out);
       continue;
@@ -154,6 +157,8 @@ export interface StructureCheck {
 
 export interface PhotoStructure {
   checks: StructureCheck[];
+  /** Folder RAW gốc còn để lại sau khi đã đóng gói đúng các RAW đó vào .zip (không tính là nơi chứa RAW thứ 2). */
+  keptRawFolder: string | null;
   valid: boolean;
   rawContainer:
     | { kind: "archive"; name: string; file: File; rawCount: number | null }
@@ -190,23 +195,47 @@ export async function analyzePhotoStructure(inventory: FolderInventory): Promise
     folders.set(top, bucket);
   }
 
-  const rawFolders = [...folders].filter(([, b]) => b.raw.length > 0 && b.jpg.length === 0);
+  let rawFolders = [...folders].filter(([, b]) => b.raw.length > 0 && b.jpg.length === 0);
   const jpgFolders = [...folders].filter(([, b]) => b.jpg.length > 0 && b.raw.length === 0);
   const mixedFolders = [...folders].filter(([, b]) => b.jpg.length > 0 && b.raw.length > 0);
+
+  // Đọc mục lục các file .zip ở thư mục gốc (rar/7z không đọc được trong trình duyệt).
+  const zipNames = new Map<InventoryFile, string[] | null>();
+  for (const archive of rootArchives) {
+    if (archive.extension === "zip") zipNames.set(archive, await listZipEntryNames(archive.file));
+  }
+  const rawNamesOf = (names: string[]) =>
+    names.filter((n) => !n.endsWith("/") && RAW_EXTENSIONS.has(getExtension(n)));
+
+  // Folder RAW gốc vẫn để lại sau khi LensProof đã đóng gói nó thành .zip (thợ chọn "Giữ"):
+  // zip chứa đúng các RAW đó → coi zip là nơi chứa RAW, folder chỉ là bản lưu trên máy.
+  let keptRawFolder: string | null = null;
+  if (rootArchives.length === 1 && rawFolders.length === 1) {
+    const names = zipNames.get(rootArchives[0]);
+    const [folderName, bucket] = rawFolders[0];
+    if (names) {
+      const inZip = rawNamesOf(names).map((n) => n.normalize("NFC")).sort();
+      const onDisk = bucket.raw.map((f) => f.relativePath.normalize("NFC")).sort();
+      if (inZip.length === onDisk.length && inZip.every((n, i) => n === onDisk[i])) {
+        keptRawFolder = folderName;
+        rawFolders = [];
+      }
+    }
+  }
   const rawContainerCount = rootArchives.length + rawFolders.length;
 
   let rawContainer: PhotoStructure["rawContainer"] = null;
+  let unreadableArchive: string | null = null;
   if (rawContainerCount === 1) {
     if (rootArchives.length === 1) {
       const archive = rootArchives[0];
-      const names = archive.extension === "zip" ? await listZipEntryNames(archive.file) : null;
+      const names = archive.extension === "zip" ? zipNames.get(archive) ?? null : null;
+      if (archive.extension === "zip" && names === null) unreadableArchive = archive.relativePath;
       rawContainer = {
         kind: "archive",
         name: archive.relativePath,
         file: archive.file,
-        rawCount: names
-          ? names.filter((n) => !n.endsWith("/") && RAW_EXTENSIONS.has(getExtension(n))).length
-          : null,
+        rawCount: names ? rawNamesOf(names).length : null,
       };
     } else {
       const [name, bucket] = rawFolders[0];
@@ -217,9 +246,21 @@ export async function analyzePhotoStructure(inventory: FolderInventory): Promise
   const jpgFolder = jpgFolders.length === 1 ? jpgFolders[0] : null;
   const jpgs = jpgFolder ? jpgFolder[1].jpg.map((f) => toLocalPhoto(f, "jpg")) : [];
   const rawByBaseName = new Map<string, LocalPhotoFile>();
-  if (rawContainer?.kind === "folder") {
-    for (const raw of rawContainer.raws) rawByBaseName.set(baseName(raw.relativePath), raw);
+  const ambiguousNames = new Set<string>();
+  const jpgNames = new Set<string>();
+  for (const jpg of jpgs) {
+    const name = baseName(jpg.relativePath);
+    if (jpgNames.has(name)) ambiguousNames.add(name);
+    jpgNames.add(name);
   }
+  if (rawContainer?.kind === "folder") {
+    for (const raw of rawContainer.raws) {
+      const name = baseName(raw.relativePath);
+      if (rawByBaseName.has(name)) ambiguousNames.add(name);
+      if (!ambiguousNames.has(name)) rawByBaseName.set(name, raw);
+    }
+  }
+  for (const name of ambiguousNames) rawByBaseName.delete(name);
 
   const rawCount = rawContainer?.kind === "folder" ? rawContainer.raws.length : rawContainer?.rawCount ?? null;
   const checks: StructureCheck[] = [
@@ -235,6 +276,24 @@ export async function analyzePhotoStructure(inventory: FolderInventory): Promise
             : rawContainer?.name,
       blocking: true,
     },
+    ...(unreadableArchive
+      ? [{
+          id: "archive-readable",
+          label: "File nén RAW đọc được",
+          ok: false,
+          detail: `"${unreadableArchive}" bị hỏng hoặc chưa ghi xong — nén lại rồi Quét lại`,
+          blocking: true,
+        }]
+      : []),
+    ...(keptRawFolder
+      ? [{
+          id: "raw-folder-kept",
+          label: "Folder RAW gốc vẫn còn cạnh file nén",
+          ok: false,
+          detail: `Khi upload lên Drive chỉ chọn file .zip và folder JPG — không upload "${keptRawFolder}"`,
+          blocking: false,
+        }]
+      : []),
     {
       id: "jpg",
       label: "01 folder ảnh JPG không nén",
@@ -262,6 +321,15 @@ export async function analyzePhotoStructure(inventory: FolderInventory): Promise
       blocking: true,
     },
   ];
+  if (ambiguousNames.size > 0) {
+    checks.push({
+      id: "ambiguous-pairs",
+      label: "Có tên ảnh trùng giữa các thư mục",
+      ok: false,
+      detail: `${ambiguousNames.size} tên cần đối chiếu thủ công. Ảnh RAW tương ứng sẽ ở nguyên vị trí khi loại JPG.`,
+      blocking: false,
+    });
+  }
   if (rawCount !== null && jpgs.length > 0 && rawCount !== jpgs.length) {
     checks.push({
       id: "count",
@@ -275,6 +343,7 @@ export async function analyzePhotoStructure(inventory: FolderInventory): Promise
   return {
     checks,
     valid: checks.every((c) => c.ok || !c.blocking),
+    keptRawFolder,
     rawContainer,
     jpgFolderName: jpgFolder?.[0] ?? null,
     jpgs,

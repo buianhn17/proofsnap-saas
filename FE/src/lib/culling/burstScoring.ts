@@ -15,6 +15,7 @@
 // để hiển thị tham khảo.
 
 import type { CullingMetrics, DetectedFace } from "./types";
+import { selectPrioritySubjects, type SubjectMode } from "./subjectPriority";
 
 export type RejectReason = "blink" | "out_of_focus";
 export type BurstRole = "best" | "alternative" | "reject";
@@ -40,6 +41,8 @@ export interface PhotoAnalysisResult {
     eye_open_score: number;
     focus_score: number;
     is_main_subject: boolean;
+    /** Sprint 2 — chủ thể ưu tiên (subjectPriority.ts), chỉ có khi preset dùng chế độ "priority". */
+    is_priority_subject: boolean;
   }[];
 }
 
@@ -49,23 +52,35 @@ export interface ScoringInput {
   metrics: CullingMetrics;
 }
 
-const FOCUS_WEIGHT = 0.5;
-const EYE_WEIGHT = 0.4;
+/** Sprint 2 — mọi ngưỡng/trọng số chấm điểm gom vào 1 cấu hình để preset theo thể loại
+ * nhiếp ảnh (cullingPresets.ts) chỉnh được. Giá trị mặc định = đúng hành vi Sprint 1. */
+export interface ScoringConfig {
+  focusWeight: number;
+  eyeWeight: number;
+  /** eyeOpenScore dưới ngưỡng -> nhắm mắt. */
+  blinkBelow: number;
+  /** Người chính mở mắt dưới mức này (nheo) -> xem lại. */
+  squintBelow: number;
+  /** focusScore dưới ngưỡng -> out nét. */
+  outOfFocusBelow: number;
+  groupMinFaces: number;
+  groupRejectClosedRatio: number;
+  groupReviewClosedRatio: number;
+  /** Var Laplacian tại đó ảnh không người đạt 0.5 điểm nét — lớn hơn = khắt khe hơn. */
+  globalSharpnessHalfPoint: number;
+  /** Điểm tổng dưới mức này (không có lý do loại) -> nhãn vàng (cullingFlag.ts). */
+  reviewScoreBelow: number;
+  subjectMode: SubjectMode;
+  /** Số chủ thể ưu tiên tối đa mỗi ảnh khi subjectMode = "priority". */
+  maxPrioritySubjects: number;
+}
 
 /** eyeOpenScore dưới ngưỡng -> coi là nhắm mắt. */
 export const BLINK_BELOW = 0.25;
-/** Ảnh ít người: có người chính mở mắt dưới mức này (nheo mắt, hoặc mặt nhỏ chưa chắc nhắm)
- * -> xem lại. */
-const SQUINT_EYE_OPEN_BELOW = 0.5;
 
 /** Từ số người chính này trở lên coi là ảnh tập thể — nhắm mắt xét theo TỈ LỆ người thay vì
  * "1 người nhắm là hỏng". 6: ảnh gia đình/nhóm nhỏ (<= 5 người) vẫn giữ luật chặt. */
 export const GROUP_MIN_FACES = 6;
-/** Ảnh tập thể: tỉ lệ người nhắm mắt VƯỢT mức này -> đề xuất loại. */
-const GROUP_REJECT_CLOSED_RATIO = 0.5;
-/** Ảnh tập thể: tỉ lệ người nhắm mắt vượt mức này (tới GROUP_REJECT_CLOSED_RATIO) -> xem lại;
- * bằng hoặc dưới -> chấp nhận được. */
-const GROUP_REVIEW_CLOSED_RATIO = 0.2;
 /** focusScore dưới ngưỡng -> out nét. Hiệu chỉnh ở faceQuality.ts: ảnh nét gốc p10 ~0.65,
  * mờ Gaussian σ1px (ảnh 2000px) trung vị ~0.29, σ1.5px p90 ~0.18. */
 export const OUT_OF_FOCUS_BELOW = 0.25;
@@ -75,22 +90,75 @@ export const OUT_OF_FOCUS_BELOW = 0.25;
 // "xanh >= 80" ~0.47.
 const GLOBAL_SHARPNESS_HALF_POINT = 90;
 
+export const DEFAULT_SCORING_CONFIG: ScoringConfig = {
+  focusWeight: 0.5,
+  eyeWeight: 0.4,
+  blinkBelow: BLINK_BELOW,
+  // Ảnh ít người: có người chính mở mắt dưới mức này (nheo mắt, hoặc mặt nhỏ chưa chắc nhắm).
+  squintBelow: 0.5,
+  outOfFocusBelow: OUT_OF_FOCUS_BELOW,
+  groupMinFaces: GROUP_MIN_FACES,
+  // Ảnh tập thể: tỉ lệ người nhắm mắt VƯỢT 50% -> loại; 20-50% -> xem lại; <= 20% -> chấp nhận.
+  groupRejectClosedRatio: 0.5,
+  groupReviewClosedRatio: 0.2,
+  globalSharpnessHalfPoint: GLOBAL_SHARPNESS_HALF_POINT,
+  // Ảnh không bị đề xuất loại nhưng điểm tổng dưới mức này -> vàng, cần PTG xem lại.
+  reviewScoreBelow: 0.55,
+  subjectMode: "all_main",
+  maxPrioritySubjects: 2,
+};
+
 // Ảnh KHÔNG phát hiện được mặt nằm trong chùm mà các ảnh khác CÓ mặt: thường là khung chủ
 // thể quay đi/che mặt/nhoè chuyển động nặng tới mức detector bỏ sót — không được coi là
 // "mắt mở hoàn hảo" (1.0), nếu không nó sẽ vượt mặt các khung có người nhìn thẳng máy ảnh.
 const MISSING_FACE_IN_FACE_BURST_EYE_SCORE = 0.3;
 
-export function globalFocusScore(sharpnessScore: number): number {
+export function globalFocusScore(
+  sharpnessScore: number,
+  halfPoint: number = GLOBAL_SHARPNESS_HALF_POINT
+): number {
   if (!(sharpnessScore > 0)) return 0;
-  return sharpnessScore / (sharpnessScore + GLOBAL_SHARPNESS_HALF_POINT);
+  return sharpnessScore / (sharpnessScore + halfPoint);
 }
 
 function mainSubjects(faces: DetectedFace[]): DetectedFace[] {
   return faces.filter((f) => f.isMainSubject);
 }
 
-function isGroupPhoto(metrics: CullingMetrics): boolean {
-  return mainSubjects(metrics.faces).length >= GROUP_MIN_FACES;
+function isGroupPhoto(metrics: CullingMetrics, config: ScoringConfig): boolean {
+  return mainSubjects(metrics.faces).length >= config.groupMinFaces;
+}
+
+interface ResolvedSubjects {
+  /** Mặt được phép quyết định đề xuất loại + tính điểm mắt/nét. */
+  decisive: DetectedFace[];
+  /** Người chính còn lại (chế độ "priority") — lỗi của họ chỉ đẩy ảnh sang "Xem lại". */
+  secondary: DetectedFace[];
+  /** Xét nhắm mắt theo tỉ lệ người (ảnh tập thể) thay vì "1 người nhắm là hỏng". */
+  groupRule: boolean;
+  /** Chủ thể ưu tiên — chỉ khác rỗng ở chế độ "priority" khi ảnh có nhân vật trung tâm rõ. */
+  priority: DetectedFace[];
+}
+
+function resolveSubjects(metrics: CullingMetrics, config: ScoringConfig): ResolvedSubjects {
+  const main = mainSubjects(metrics.faces);
+  const isGroup = main.length >= config.groupMinFaces;
+  if (config.subjectMode === "none") {
+    return { decisive: [], secondary: [], groupRule: false, priority: [] };
+  }
+  if (config.subjectMode === "all_main" || main.length === 0) {
+    return { decisive: main, secondary: [], groupRule: isGroup, priority: [] };
+  }
+  const { indices, noClearLead } = selectPrioritySubjects(metrics.faces, config.maxPrioritySubjects);
+  // Nhiều người nổi bật ngang nhau (ảnh nhóm không có nhân vật trung tâm) -> chấm như "all_main".
+  if (noClearLead) return { decisive: main, secondary: [], groupRule: isGroup, priority: [] };
+  const priority = indices.map((index) => metrics.faces[index]);
+  return {
+    decisive: priority,
+    secondary: main.filter((face) => !priority.includes(face)),
+    groupRule: false,
+    priority,
+  };
 }
 
 interface PhotoScore {
@@ -100,14 +168,19 @@ interface PhotoScore {
   reasons: RejectReason[];
   needsReview: boolean;
   groupEyes: { closed: number; total: number } | null;
+  priorityFaces: DetectedFace[];
 }
 
 /**
  * Chấm 1 ảnh độc lập. `burstHasFaces`: có ảnh nào khác trong cùng chùm phát hiện được mặt
  * không (xem MISSING_FACE_IN_FACE_BURST_EYE_SCORE) — gọi lẻ ngoài ngữ cảnh chùm thì để false.
  */
-export function scorePhoto(metrics: CullingMetrics, burstHasFaces = false): PhotoScore {
-  const subjects = mainSubjects(metrics.faces);
+export function scorePhoto(
+  metrics: CullingMetrics,
+  burstHasFaces = false,
+  config: ScoringConfig = DEFAULT_SCORING_CONFIG
+): PhotoScore {
+  const { decisive: subjects, secondary, groupRule, priority } = resolveSubjects(metrics, config);
   const reasons: RejectReason[] = [];
   let needsReview = false;
   let groupEyes: PhotoScore["groupEyes"] = null;
@@ -118,34 +191,53 @@ export function scorePhoto(metrics: CullingMetrics, burstHasFaces = false): Phot
     focus = subjects.reduce((sum, f) => sum + f.focusScore, 0) / subjects.length;
     // Mặt lowDetail (người đứng xa) không đủ pixel để 1 mình nó quyết định loại ảnh.
     const reliable = subjects.filter((f) => !f.lowDetail);
-    if (subjects.length >= GROUP_MIN_FACES) {
+    if (groupRule) {
       // Ảnh tập thể: đếm cả mặt lowDetail (ảnh cả lớp thì gần như mọi mặt đều lowDetail) —
       // sai số từng mặt được trung bình bớt khi xét tỉ lệ trên vài chục người.
-      const closed = subjects.filter((f) => f.eyeOpenScore < BLINK_BELOW).length;
+      const closed = subjects.filter((f) => f.eyeOpenScore < config.blinkBelow).length;
       const closedRatio = closed / subjects.length;
       groupEyes = { closed, total: subjects.length };
       eye = 1 - closedRatio;
-      if (closedRatio > GROUP_REJECT_CLOSED_RATIO) reasons.push("blink");
-      else if (closedRatio > GROUP_REVIEW_CLOSED_RATIO) needsReview = true;
+      if (closedRatio > config.groupRejectClosedRatio) reasons.push("blink");
+      else if (closedRatio > config.groupReviewClosedRatio) needsReview = true;
     } else {
       eye = Math.min(...subjects.map((f) => f.eyeOpenScore));
-      if (reliable.some((f) => f.eyeOpenScore < BLINK_BELOW)) reasons.push("blink");
-      if (subjects.some((f) => f.eyeOpenScore < SQUINT_EYE_OPEN_BELOW)) needsReview = true;
+      if (reliable.some((f) => f.eyeOpenScore < config.blinkBelow)) reasons.push("blink");
+      if (subjects.some((f) => f.eyeOpenScore < config.squintBelow)) needsReview = true;
     }
     // Loại khi BẤT KỲ người chính nào out nét — trung bình cao không cứu được 1 gương mặt
     // chính bị nhoè.
-    if (reliable.some((f) => f.focusScore < OUT_OF_FOCUS_BELOW)) reasons.push("out_of_focus");
+    if (reliable.some((f) => f.focusScore < config.outOfFocusBelow)) reasons.push("out_of_focus");
+    // Chế độ chủ thể ưu tiên: người chính phụ nhắm mắt/out nét không đủ để loại, chỉ xem lại.
+    if (
+      secondary.some(
+        (f) => !f.lowDetail && (f.eyeOpenScore < config.blinkBelow || f.focusScore < config.outOfFocusBelow)
+      )
+    ) {
+      needsReview = true;
+    }
   } else {
-    focus = globalFocusScore(metrics.sharpnessScore);
-    eye = burstHasFaces ? MISSING_FACE_IN_FACE_BURST_EYE_SCORE : null;
-    if (focus < OUT_OF_FOCUS_BELOW) reasons.push("out_of_focus");
+    focus = globalFocusScore(metrics.sharpnessScore, config.globalSharpnessHalfPoint);
+    eye = burstHasFaces && config.subjectMode !== "none" ? MISSING_FACE_IN_FACE_BURST_EYE_SCORE : null;
+    if (focus < config.outOfFocusBelow) reasons.push("out_of_focus");
   }
 
   // Ảnh không người (phong cảnh, chi tiết, đồ vật): không có thành phần mắt -> chỉ độ nét.
+  const weightSum = config.focusWeight + config.eyeWeight;
   const overall =
-    eye === null ? focus : (FOCUS_WEIGHT * focus + EYE_WEIGHT * eye) / (FOCUS_WEIGHT + EYE_WEIGHT);
+    eye === null || !(weightSum > 0)
+      ? focus
+      : (config.focusWeight * focus + config.eyeWeight * eye) / weightSum;
 
-  return { overall, focus, suggestReject: reasons.length > 0, reasons, needsReview, groupEyes };
+  return {
+    overall,
+    focus,
+    suggestReject: reasons.length > 0,
+    reasons,
+    needsReview,
+    groupEyes,
+    priorityFaces: priority,
+  };
 }
 
 // --- So độ mở mắt tương đối trong chùm burst ---
@@ -217,8 +309,8 @@ function assignFaceTracks(members: ScoringInput[]): { tracks: FaceTrack[]; track
  * lại rõ rệt so với chính người đó ở khung mở mắt to nhất trong chùm. Ảnh tập thể giữ
  * nguyên: mặt đứng sát nhau (cách ~1 bề rộng mặt), máy lệch nhẹ giữa 2 khung là ghép nhầm
  * người bên cạnh; EAR của mặt nhỏ lại nhiễu — so tương đối chỉ khuếch đại nhiễu. */
-function withBurstRelativeEyes(members: ScoringInput[]): CullingMetrics[] {
-  const comparable = members.filter((m) => !isGroupPhoto(m.metrics));
+function withBurstRelativeEyes(members: ScoringInput[], config: ScoringConfig): CullingMetrics[] {
+  const comparable = members.filter((m) => !isGroupPhoto(m.metrics, config));
   if (comparable.length < 2) return members.map((m) => m.metrics);
   const { tracks, trackOf } = assignFaceTracks(comparable);
   const adjusted = new Map<ScoringInput, CullingMetrics>();
@@ -249,7 +341,10 @@ function round3(value: number): number {
  * điểm thì ảnh nét hơn) — kể cả khi cả chùm đều có lỗi (khi đó best pick vẫn mang
  * suggest_reject để UI cảnh báo, nhưng PTG vẫn biết khung "đỡ tệ nhất" là khung nào).
  */
-export function scoreBursts(inputs: ScoringInput[]): Map<string, PhotoAnalysisResult> {
+export function scoreBursts(
+  inputs: ScoringInput[],
+  config: ScoringConfig = DEFAULT_SCORING_CONFIG
+): Map<string, PhotoAnalysisResult> {
   const byBurst = new Map<string, ScoringInput[]>();
   for (const input of inputs) {
     const group = byBurst.get(input.burstGroupId);
@@ -260,11 +355,11 @@ export function scoreBursts(inputs: ScoringInput[]): Map<string, PhotoAnalysisRe
   const results = new Map<string, PhotoAnalysisResult>();
   for (const [burstGroupId, members] of byBurst) {
     const burstHasFaces = members.some((m) => mainSubjects(m.metrics.faces).length > 0);
-    const adjustedMetrics = withBurstRelativeEyes(members);
+    const adjustedMetrics = withBurstRelativeEyes(members, config);
     const scored = members.map((member, index) => ({
       member,
       metrics: adjustedMetrics[index],
-      score: scorePhoto(adjustedMetrics[index], burstHasFaces),
+      score: scorePhoto(adjustedMetrics[index], burstHasFaces, config),
     }));
     const best = scored.reduce((a, b) =>
       b.score.overall > a.score.overall ||
@@ -287,10 +382,11 @@ export function scoreBursts(inputs: ScoringInput[]): Map<string, PhotoAnalysisRe
         overall_score: round3(score.overall),
         faces: metrics.faces.map((f) => ({
           bbox: [round3(f.box.x), round3(f.box.y), round3(f.box.width), round3(f.box.height)],
-          is_blinking: f.eyeOpenScore < BLINK_BELOW,
+          is_blinking: f.eyeOpenScore < config.blinkBelow,
           eye_open_score: round3(f.eyeOpenScore),
           focus_score: round3(f.focusScore),
           is_main_subject: f.isMainSubject,
+          is_priority_subject: score.priorityFaces.includes(f),
         })),
       });
     }

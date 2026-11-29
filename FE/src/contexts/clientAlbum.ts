@@ -6,6 +6,7 @@
 // albumDeadlineMiddleware.js).
 
 import { createContext, useContext, useEffect, useState } from "react";
+import type { ClientAccess } from "../lib/clientAccess";
 
 export interface PublicAlbum {
   id: string;
@@ -17,6 +18,9 @@ export interface PublicAlbum {
   download_zip_unlocked: boolean;
   // FR-07 — số ảnh tối đa mỗi khách được chọn; null = không giới hạn.
   max_selectable_photos: number | null;
+  /** Sprint 4 */
+  album_type?: "proofing" | "delivery" | "event";
+  welcome_message?: string | null;
 }
 
 export interface ClientAlbumContextValue {
@@ -24,7 +28,10 @@ export interface ClientAlbumContextValue {
   /** Mục 5.2 — mốc khách xác nhận hoàn tất chọn ảnh theo lần tải album gần nhất. */
   completedAt: string | null;
   isLoading: boolean;
+  error?: string | null;
   serverOffsetMs: number;
+  /** Sprint 4 — quyền hiệu lực + nhóm của khách (LEGACY_ACCESS nếu BE chưa trả). */
+  access: ClientAccess;
   refetch: () => Promise<void>;
 }
 

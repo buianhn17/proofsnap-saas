@@ -217,7 +217,11 @@ export default function CrewSubmitPage() {
             </div>
             {/* key theo loại hình: đổi ảnh ↔ quay thì làm lại từ đầu */}
             {crewType === "photo" ? (
-              <PhotoCullStep key="photo" onOutcome={handleOutcome} />
+              <PhotoCullStep
+                key="photo"
+                onOutcome={handleOutcome}
+                naming={{ show: data.show, crewName: crewName.trim() || "Thợ", role }}
+              />
             ) : (
               <VideoScanStep key="video" onOutcome={handleOutcome} />
             )}

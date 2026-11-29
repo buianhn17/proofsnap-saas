@@ -13,11 +13,18 @@ const photosRoute = require("./routes/photos");
 const clientRoute = require("./routes/client");
 const studioRoute = require("./routes/studio");
 const adminRoute = require("./routes/admin");
+const uploadSessionsRoute = require("./routes/uploadSessions");
+const publicInvitesRoute = require("./routes/publicInvites");
+const brandingRoute = require("./routes/branding");
+const editorPortalRoute = require("./routes/editorPortal");
 const { notFoundHandler, errorHandler } = require("./middlewares/errorMiddleware");
 const { validateUuidParams } = require("./middlewares/validateUuidParams");
+const { securityHeaders } = require("./middlewares/securityHeaders");
+const { rateLimit } = require("./middlewares/rateLimit");
 
 function createApp() {
   const app = express();
+  app.disable("x-powered-by");
   // Sau reverse proxy (nginx/Render...) cần TRUST_PROXY để req.ip là IP thật của khách —
   // rate limit nhập PIN (L8) khoá theo IP. VD: TRUST_PROXY=1 (tin 1 tầng proxy).
   if (process.env.TRUST_PROXY) {
@@ -31,6 +38,7 @@ function createApp() {
       credentials: true,
     })
   );
+  app.use(securityHeaders);
   app.use(morgan("dev"));
   app.use(express.json());
   app.use(cookieParser());
@@ -42,6 +50,12 @@ function createApp() {
   app.use("/api/albums", albumsRoute);
   // :albumId nằm ở đường dẫn mount nên router.param của photosRoute không thấy — kiểm tra ở đây.
   app.use("/api/albums/:albumId/photos", validateUuidParams, photosRoute);
+  app.use("/api/upload-sessions", uploadSessionsRoute);
+  // Security sprint — trần chung cho mọi API công khai (mỗi IP), các route nhạy cảm có trần riêng.
+  app.use("/api/public", rateLimit({ name: "public", windowSeconds: 60, max: 1200 }));
+  app.use("/api/public/invites", publicInvitesRoute);
+  app.use("/api/public/edit-tasks", editorPortalRoute);
+  app.use("/api/branding", brandingRoute);
   app.use("/api/public/albums", clientRoute);
   app.use("/api/studio", studioRoute);
   app.use("/api", adminRoute);

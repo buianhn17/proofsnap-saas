@@ -184,7 +184,62 @@ function validateCreateShow(body) {
     shootEndTime: validateShootEndTime(body.shoot_end_time, shootDate),
     className: requireText(body.class_name, "class_name", 40, "INVALID_CLASS_NAME"),
     schoolName: requireText(body.school_name, "school_name", 160, "INVALID_SCHOOL_NAME"),
+    rawZipNameTemplate: validateRawZipNameTemplate(body.raw_zip_name_template),
   };
+}
+
+// ---------------------------------------------------------------- tên file nén RAW
+
+// Biến dùng được trong mẫu tên file .zip RAW (FE dựng tên thật: lib/rawZipName.ts).
+const RAW_ZIP_NAME_TOKENS = ["ngay", "tho", "vai_tro", "so_file", "lop", "truong", "ma_show"];
+const DEFAULT_RAW_ZIP_NAME_TEMPLATE = "{ngay} {tho} {vai_tro} {so_file} file {lop} {truong} - RAW";
+// Ký tự Windows/macOS không cho trong tên file.
+const FORBIDDEN_FILENAME_CHARS = /[\\/:*?"<>|\u0000-\u001f]/;
+
+/**
+ * undefined → không đổi · null/"" → dùng mẫu mặc định · chuỗi → kiểm tra rồi giữ nguyên.
+ * Mẫu chỉ được chứa các biến đã biết và ký tự hợp lệ trong tên file; phần ".zip" do hệ thống thêm.
+ */
+function validateRawZipNameTemplate(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") {
+    throw validationError("raw_zip_name_template phải là chuỗi", "INVALID_RAW_ZIP_NAME_TEMPLATE");
+  }
+  const template = cleanText(value).replace(/\.zip$/i, "").trim();
+  if (!template) return null;
+  if (template.length > 160) {
+    throw validationError("Mẫu tên file nén tối đa 160 ký tự", "INVALID_RAW_ZIP_NAME_TEMPLATE");
+  }
+  if (FORBIDDEN_FILENAME_CHARS.test(template)) {
+    throw validationError(
+      'Mẫu tên file nén không được chứa các ký tự \\ / : * ? " < > |',
+      "INVALID_RAW_ZIP_NAME_TEMPLATE"
+    );
+  }
+  const unknown = [...template.matchAll(/\{([^{}]*)\}/g)]
+    .map((m) => m[1])
+    .filter((name) => !RAW_ZIP_NAME_TOKENS.includes(name));
+  if (unknown.length > 0) {
+    throw validationError(
+      `Biến không hợp lệ: {${unknown[0]}}. Dùng được: ${RAW_ZIP_NAME_TOKENS.map((t) => `{${t}}`).join(" ")}`,
+      "INVALID_RAW_ZIP_NAME_TEMPLATE"
+    );
+  }
+  if (/[{}]/.test(template.replace(/\{[a-z_]+\}/g, ""))) {
+    throw validationError("Dấu ngoặc nhọn trong mẫu tên chưa đóng/mở đúng", "INVALID_RAW_ZIP_NAME_TEMPLATE");
+  }
+  if (/^[.\s]|[.\s]$/.test(template)) {
+    throw validationError("Tên file không được bắt đầu hoặc kết thúc bằng dấu chấm/khoảng trắng", "INVALID_RAW_ZIP_NAME_TEMPLATE");
+  }
+  return template;
+}
+
+function validateShowSettings(body) {
+  if (body.raw_zip_name_template === undefined) {
+    throw validationError("Không có cài đặt nào để cập nhật", "NO_SETTINGS");
+  }
+  return { rawZipNameTemplate: validateRawZipNameTemplate(body.raw_zip_name_template) };
 }
 
 // ---------------------------------------------------------------- submission
@@ -389,6 +444,10 @@ module.exports = {
   generateInviteCode,
   normalizeInviteCode,
   validateCreateShow,
+  validateShowSettings,
+  validateRawZipNameTemplate,
+  RAW_ZIP_NAME_TOKENS,
+  DEFAULT_RAW_ZIP_NAME_TEMPLATE,
   validateSubmission,
   normalizeRolePosition,
   isGoogleDriveUrl,

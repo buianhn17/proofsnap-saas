@@ -12,6 +12,12 @@ const UUID_PARAMS = {
   showId: { error: "SHOW_NOT_FOUND", message: "Không tìm thấy show" },
   submissionId: { error: "SUBMISSION_NOT_FOUND", message: "Không tìm thấy lượt bàn giao" },
   clientId: { error: "CLIENT_NOT_FOUND", message: "Không tìm thấy khách hàng" },
+  sessionId: { error: "UPLOAD_SESSION_NOT_FOUND", message: "Không tìm thấy phiên upload" },
+  inviteId: { error: "INVITE_NOT_FOUND", message: "Không tìm thấy link mời" },
+  groupId: { error: "GROUP_NOT_FOUND", message: "Không tìm thấy nhóm" },
+  versionId: { error: "VERSION_NOT_FOUND", message: "Không tìm thấy phiên bản" },
+  taskId: { error: "TASK_NOT_FOUND", message: "Không tìm thấy công việc" },
+  deliveryId: { error: "DELIVERY_NOT_FOUND", message: "Không tìm thấy đợt bàn giao" },
 };
 
 function isUuid(value) {

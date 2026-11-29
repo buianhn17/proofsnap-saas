@@ -37,10 +37,10 @@ export function ClientSelectionProvider({ children }: { children: ReactNode }) {
   const limitReached = maxSelectable !== null && selectedCount >= maxSelectable;
   const isReadOnly = expired || completedAt !== null;
 
-  const hydrate = useCallback((ids: string[], max: number | null, completed: string | null) => {
+  const hydrate = useCallback((ids: string[], max?: number | null, completed?: string | null) => {
     setSelected(new Set(ids));
     setServerMax(max);
-    setCompletionOverride({ value: completed });
+    setCompletionOverride(completed === undefined ? null : { value: completed });
   }, []);
 
   const toggle = useCallback(

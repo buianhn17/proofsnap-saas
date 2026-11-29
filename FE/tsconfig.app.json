@@ -23,5 +23,6 @@
     "noFallthroughCasesInSwitch": true
   },
   "include": ["src"],
-  "exclude": ["src/**/*.worker.ts"]
+  // rawCorpus.test.ts: harness chỉ chạy bằng vitest trên Node (đọc file RAW thật từ đĩa).
+  "exclude": ["src/**/*.worker.ts", "src/lib/culling/__tests__/rawCorpus.test.ts"]
 }

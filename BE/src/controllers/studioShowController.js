@@ -6,6 +6,8 @@ const {
   generateInviteCode,
   normalizeInviteCode,
   validateCreateShow,
+  validateShowSettings,
+  DEFAULT_RAW_ZIP_NAME_TEMPLATE,
   validateSubmission,
   formatFolderName,
   validateReview,
@@ -47,6 +49,9 @@ function toShow(row) {
     school_name: row.school_name,
     status: row.status,
     studio_name: row.studio_name,
+    // Mẫu tên file .zip RAW khi thợ nộp; null = mẫu mặc định (raw_zip_name_template_default)
+    raw_zip_name_template: row.raw_zip_name_template ?? null,
+    raw_zip_name_template_default: DEFAULT_RAW_ZIP_NAME_TEMPLATE,
     created_at: row.created_at,
     stats: {
       member_count: row.member_count,
@@ -108,7 +113,9 @@ async function create(req, res, next) {
           inviteCode: generateInviteCode(prefix, attempt),
           ...input,
         });
-        return res.status(201).json({ show });
+        return res.status(201).json({
+          show: { ...show, raw_zip_name_template_default: DEFAULT_RAW_ZIP_NAME_TEMPLATE },
+        });
       } catch (error) {
         const isCodeCollision =
           error.code === "23505" && error.constraint === "studio_shows_invite_code_key";
@@ -309,6 +316,22 @@ async function review(req, res, next) {
   }
 }
 
+async function updateSettings(req, res, next) {
+  try {
+    const userId = getUserId(req);
+    if (!UUID_PATTERN.test(req.params.showId)) throw showNotFound();
+    const input = validateShowSettings(req.body || {});
+    const show = await studioShowModel.findShowForUser(req.params.showId, userId);
+    if (!show) throw showNotFound();
+    if (!show.is_owner) throw notStudioOwner("đổi cài đặt bàn giao");
+    const updated = await studioShowModel.updateShowSettings(show.id, userId, input);
+    if (!updated) throw showNotFound();
+    res.json({ show: toShow({ ...show, ...updated }) });
+  } catch (error) {
+    next(error);
+  }
+}
+
 async function remove(req, res, next) {
   try {
     const userId = getUserId(req);
@@ -323,4 +346,4 @@ async function remove(req, res, next) {
   }
 }
 
-module.exports = { create, list, getOne, join, submit, review, remove };
+module.exports = { create, list, getOne, join, submit, review, remove, updateSettings };

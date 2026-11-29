@@ -48,15 +48,6 @@ body {
   }
 }
 
-@keyframes slowSpin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 @keyframes fadeInUp {
   from {
     opacity: 0;
@@ -79,18 +70,8 @@ body {
   }
 }
 
-@keyframes shimmer {
-  100% {
-    transform: translateX(100%);
-  }
-}
-
 .animate-ambient-pulse {
   animation: ambientPulse 12s ease-in-out infinite;
-}
-
-.animate-slow-spin {
-  animation: slowSpin 40s linear infinite;
 }
 
 @keyframes fadeIn {
@@ -119,15 +100,6 @@ body {
   }
   to {
     transform: translateY(0);
-  }
-}
-
-@keyframes slideInLeft {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(0);
   }
 }
 

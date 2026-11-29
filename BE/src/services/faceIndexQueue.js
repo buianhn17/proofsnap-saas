@@ -89,8 +89,8 @@ async function indexPhoto(job) {
     const buffer = job.imageBuffer ?? (await downloadFileBuffer(job.photographerId, job.driveFileId));
     faces = await detectFaces(buffer);
   }
-  await photoFaceEmbeddingModel.createEmbeddingsForPhoto(job.photoId, faces, { replaceExisting: true });
-  await photoModel.setFaceIndexStatus(job.photoId, "done");
+  // Ghi có kiểm tra lại cờ vị thành niên trong cùng transaction (chặn race — xem model).
+  await photoFaceEmbeddingModel.storeEmbeddingsForQueuedPhoto(job.photoId, faces);
   await removeCrops(job.photoId);
 }
 
@@ -116,13 +116,19 @@ async function runJob(job) {
   }
 }
 
+// Ảnh đang chạy: không cho chạy chồng job thứ 2 cùng ảnh (resume + requeue cùng lúc).
+const runningIds = new Set();
+
 function pump() {
   while (running < CONCURRENCY && queue.length > 0) {
     const job = queue.shift();
     queuedIds.delete(job.photoId);
+    if (runningIds.has(job.photoId)) continue;
+    runningIds.add(job.photoId);
     running += 1;
     runJob(job).finally(() => {
       running -= 1;
+      runningIds.delete(job.photoId);
       pump();
     });
   }

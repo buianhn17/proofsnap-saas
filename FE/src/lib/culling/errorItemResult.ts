@@ -29,6 +29,7 @@ export function errorItemResult(message: string): WorkerItemResult {
       capturedAtMs: null,
       timestampSource: "file",
       exif: { focalLengthMm: null, fNumber: null, exposureTimeS: null, iso: null },
+      camera: { cameraMake: null, cameraModel: null, cameraSerial: null, lensModel: null },
       histogram: [],
       signature: [],
     },

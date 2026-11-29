@@ -8,8 +8,14 @@ import { scorePhoto } from "../../lib/culling/burstScoring";
 import {
   FILE_SYSTEM_ACCESS_UNSUPPORTED_MESSAGE,
   isFileSystemAccessSupported,
+  QUARANTINE_FOLDER_NAME,
 } from "../../lib/localFolderImport";
-import { deleteRejectedPairsFromOriginal } from "../../lib/localFileActions";
+import {
+  emptyQuarantine,
+  listQuarantine,
+  moveRejectedToQuarantine,
+  restoreFromQuarantine,
+} from "../../lib/localFileActions";
 import {
   analyzePhotoStructure,
   baseName,
@@ -31,6 +37,8 @@ import {
   XIcon,
 } from "../Icons";
 import type { StepOutcome } from "./stepOutcome";
+import RawZipPackCard, { type RawZipNaming } from "./RawZipPackCard";
+import type { RawPackResult } from "../../lib/rawZipPack";
 
 type Reason = "closed_eyes" | "blurry" | "overexposed" | "unreadable";
 type Decision = "keep" | "reject";
@@ -60,7 +68,14 @@ function reasonsFor(item: CullingTestItem): Reason[] {
   return reasons;
 }
 
-export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: StepOutcome | null) => void }) {
+export default function PhotoCullStep({
+  onOutcome,
+  naming,
+}: {
+  onOutcome: (outcome: StepOutcome | null) => void;
+  /** Thông tin để đặt tên file .zip RAW theo mẫu Studio (null = không hiện bước nén). */
+  naming?: RawZipNaming | null;
+}) {
   const supported = isFileSystemAccessSupported();
   const [inventory, setInventory] = useState<FolderInventory | null>(null);
   const [structure, setStructure] = useState<PhotoStructure | null>(null);
@@ -86,6 +101,11 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState<{ done: number; total: number } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Số file đang nằm trong thư mục ảnh loại (_LensProof_Loai) của thư mục bàn giao.
+  const [quarantineCount, setQuarantineCount] = useState(0);
+  const [quarantineBusy, setQuarantineBusy] = useState<"restore" | "empty" | null>(null);
+  const [quarantineError, setQuarantineError] = useState<string | null>(null);
+  const [confirmEmpty, setConfirmEmpty] = useState(false);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
 
   const revokeAll = useCallback(() => {
@@ -172,6 +192,8 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
       setItems(new Map());
       const analyzed = await analyzePhotoStructure(picked);
       setInventory(picked);
+      setPackFolder(null);
+      setQuarantineCount(0);
       setStructure(analyzed);
       if (analyzed.jpgs.length > 0) void runAnalysis(analyzed);
     } catch (err) {
@@ -247,6 +269,51 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
 
   useEffect(() => onOutcome(outcome), [outcome, onOutcome]);
 
+  // ---------------------------------------------------------------- nén RAW (sau khi lọc xong)
+
+  // Folder RAW đã đóng gói vào .zip: từ giờ nơi chứa RAW là file nén (folder gốc giữ hay xoá
+  // tuỳ thợ). Cập nhật cấu trúc tại chỗ — không quét lại để không mất quyết định lọc ảnh.
+  const handlePacked = useCallback((result: RawPackResult, file: File) => {
+    setStructure((prev) => {
+      if (!prev || prev.rawContainer?.kind !== "folder") return prev;
+      const folderName = prev.rawContainer.name;
+      const checks = prev.checks.filter((c) => c.id !== "raw" && c.id !== "count");
+      checks.unshift(
+        { id: "raw", label: "01 file nén RAW (.zip/.rar/.7z) hoặc 01 folder RAW", ok: true, detail: result.fileName, blocking: true },
+        {
+          id: "raw-folder-kept",
+          label: "Folder RAW gốc vẫn còn cạnh file nén",
+          ok: false,
+          detail: `Khi upload lên Drive chỉ chọn file .zip và folder JPG — không upload "${folderName}"`,
+          blocking: false,
+        }
+      );
+      return {
+        ...prev,
+        checks,
+        valid: checks.every((c) => c.ok || !c.blocking),
+        keptRawFolder: folderName,
+        rawContainer: { kind: "archive", name: result.fileName, file, rawCount: result.rawCount },
+        rawByBaseName: new Map(),
+      };
+    });
+  }, []);
+
+  const handleRawFolderDeleted = useCallback(() => {
+    setStructure((prev) => {
+      if (!prev) return prev;
+      const checks = prev.checks.filter((c) => c.id !== "raw-folder-kept");
+      return { ...prev, checks, valid: checks.every((c) => c.ok || !c.blocking), keptRawFolder: null };
+    });
+  }, []);
+
+  const [packFolder, setPackFolder] = useState<string | null>(null);
+  useEffect(() => {
+    if (structure?.rawContainer?.kind === "folder") setPackFolder(structure.rawContainer.name);
+    else if (!structure) setPackFolder(null);
+  }, [structure]);
+  const cullingDone = analysisComplete && derived.unresolved.length === 0 && derived.toDelete.length === 0;
+
   // ---------------------------------------------------------------- actions
 
   const decide = useCallback((path: string, decision: Decision | null) => {
@@ -275,6 +342,8 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
     });
   }
 
+  // Không xoá ảnh loại: chuyển vào _LensProof_Loai/ trong thư mục bàn giao — loại nhầm thì khôi
+  // phục được. Trước khi upload lên Drive để nộp, thợ xoá hẳn thư mục đó (nút bên dưới).
   async function handleDelete() {
     if (!inventory || !structure) return;
     const jpgByPath = new Map(structure.jpgs.map((j) => [j.relativePath, j]));
@@ -286,8 +355,8 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
     setDeleteError(null);
     setDeleting({ done: 0, total: pairs.length });
     try {
-      await deleteRejectedPairsFromOriginal(inventory.rootHandle, pairs, (p) =>
-        setDeleting({ done: p.deletedFiles, total: p.totalFiles })
+      const result = await moveRejectedToQuarantine(inventory.rootHandle, pairs, (p) =>
+        setDeleting({ done: p.done, total: p.total })
       );
       setDeleted((prev) => {
         const next = { ...prev };
@@ -295,14 +364,63 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
         return next;
       });
       setDeletedRawCount((n) => n + pairs.filter((p) => p.raw).length);
+      setQuarantineCount((n) => n + result.movedFiles);
       setConfirmDelete(false);
     } catch (err) {
       setDeleteError(
-        (err instanceof Error ? err.message : "Xoá file thất bại") +
-          " — một phần ảnh có thể đã bị xoá. Bấm “Quét lại” để cập nhật."
+        (err instanceof Error ? err.message : "Chuyển file thất bại") +
+          " — một phần ảnh có thể đã được chuyển. Bấm “Quét lại” để cập nhật."
       );
     } finally {
       setDeleting(null);
+    }
+  }
+
+  // Quét lại thư mục: đếm file đang nằm trong thư mục ảnh loại từ lượt trước.
+  useEffect(() => {
+    if (!inventory) return;
+    let cancelled = false;
+    listQuarantine(inventory.rootHandle)
+      .then((files) => !cancelled && setQuarantineCount(files.length))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [inventory]);
+
+  async function handleRestoreAll() {
+    if (!inventory) return;
+    setQuarantineError(null);
+    setQuarantineBusy("restore");
+    try {
+      const result = await restoreFromQuarantine(inventory.rootHandle);
+      setQuarantineCount(result.conflicts.length);
+      setDeleted({});
+      setDeletedRawCount(0);
+      if (result.conflicts.length > 0) {
+        setQuarantineError(
+          `${formatCount(result.conflicts.length)} file không khôi phục được vì chỗ cũ đã có file cùng tên.`
+        );
+      }
+    } catch (err) {
+      setQuarantineError(err instanceof Error ? err.message : "Khôi phục thất bại");
+    } finally {
+      setQuarantineBusy(null);
+    }
+  }
+
+  async function handleEmptyQuarantine() {
+    if (!inventory) return;
+    setQuarantineError(null);
+    setQuarantineBusy("empty");
+    try {
+      await emptyQuarantine(inventory.rootHandle);
+      setQuarantineCount(0);
+      setConfirmEmpty(false);
+    } catch (err) {
+      setQuarantineError(err instanceof Error ? err.message : "Xoá thư mục ảnh loại thất bại");
+    } finally {
+      setQuarantineBusy(null);
     }
   }
 
@@ -432,7 +550,7 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
                 {derived.unresolved.length > 0
                   ? `Còn ${formatCount(derived.unresolved.length)} ảnh AI đánh dấu chưa xử lý`
                   : derived.toDelete.length > 0
-                    ? `${formatCount(derived.toDelete.length)} ảnh đã chọn loại — xoá khỏi máy để mở khoá bước 3`
+                    ? `${formatCount(derived.toDelete.length)} ảnh đã chọn loại — chuyển ra khỏi thư mục nộp để mở khoá bước 3`
                     : analysisComplete
                       ? "Sạch — không còn ảnh rác"
                       : "Đang chờ AI phân tích xong"}
@@ -451,11 +569,40 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
                   disabled={running}
                   className="inline-flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
                 >
-                  <TrashIcon size={14} /> Xoá {formatCount(derived.toDelete.length)} ảnh đã loại khỏi máy
+                  <TrashIcon size={14} /> Chuyển {formatCount(derived.toDelete.length)} ảnh đã loại ra thư mục riêng
                 </button>
               )}
             </div>
           </div>
+
+          {quarantineCount > 0 && (
+            <div className="rounded-2xl border border-amber-500/25 bg-amber-950/30 p-4 text-xs text-amber-100">
+              <p>
+                <strong className="text-amber-50">{formatCount(quarantineCount)} file ảnh loại</strong> đang nằm trong
+                thư mục <code className="text-amber-50">{QUARANTINE_FOLDER_NAME}</code> bên trong thư mục bàn giao. Khi
+                upload lên Drive để nộp, <strong>đừng đưa thư mục này lên</strong> — hoặc xoá hẳn nó khi đã chắc chắn.
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleRestoreAll}
+                  disabled={quarantineBusy !== null || running}
+                  className={`${secondaryButtonClass} px-3 py-1.5 text-xs`}
+                >
+                  {quarantineBusy === "restore" ? "Đang khôi phục…" : "Khôi phục tất cả về chỗ cũ"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmEmpty(true)}
+                  disabled={quarantineBusy !== null || running}
+                  className="inline-flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                >
+                  <TrashIcon size={12} /> Xoá hẳn thư mục ảnh loại
+                </button>
+              </div>
+              {quarantineError && <p role="alert" className="mt-2 text-rose-300">{quarantineError}</p>}
+            </div>
+          )}
 
           <div role="group" aria-label="Lọc ảnh hiển thị" className="flex flex-wrap gap-1.5">
             {(
@@ -497,13 +644,26 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
         </section>
       )}
 
+      {naming && inventory && packFolder && structure?.valid && cullingDone && (
+        <RawZipPackCard
+          key={`${inventory.folderName}/${packFolder}`}
+          root={inventory.rootHandle}
+          folderName={packFolder}
+          naming={naming}
+          refreshKey={deletedRawCount + quarantineCount}
+          disabled={running || deleting !== null}
+          onPacked={handlePacked}
+          onFolderDeleted={handleRawFolderDeleted}
+        />
+      )}
+
       <Dialog
         open={confirmDelete}
         onClose={() => setConfirmDelete(false)}
         dismissible={deleting === null}
         size="sm"
-        title={`Xoá ${formatCount(derived.toDelete.length)} ảnh khỏi máy?`}
-        description="Xoá vĩnh viễn, không vào thùng rác, không hoàn tác"
+        title={`Chuyển ${formatCount(derived.toDelete.length)} ảnh đã loại ra thư mục riêng?`}
+        description={`Không xoá — ảnh được chuyển vào thư mục ${QUARANTINE_FOLDER_NAME}, khôi phục được`}
         icon={<TrashIcon size={18} />}
         footer={
           <>
@@ -516,23 +676,54 @@ export default function PhotoCullStep({ onOutcome }: { onOutcome: (outcome: Step
               disabled={deleting !== null}
               className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-rose-500 disabled:opacity-60"
             >
-              {deleting ? `Đang xoá ${deleting.done}/${deleting.total}…` : "Xoá vĩnh viễn"}
+              {deleting ? `Đang chuyển ${deleting.done}/${deleting.total}…` : "Chuyển ảnh loại"}
             </button>
           </>
         }
       >
         <div className="flex flex-col gap-3 text-sm text-zinc-300">
           <p>
-            Trình duyệt sẽ xin quyền ghi vào thư mục <strong className="text-white">“{inventory?.folderName}”</strong> rồi xoá các ảnh JPG đã loại
-            {structure?.rawContainer?.kind === "folder" ? " cùng file RAW cùng tên." : "."}
+            Trình duyệt sẽ xin quyền ghi vào thư mục <strong className="text-white">“{inventory?.folderName}”</strong> rồi chuyển các
+            ảnh JPG đã loại{structure?.rawContainer?.kind === "folder" ? " cùng file RAW cùng tên" : ""} vào thư mục con{" "}
+            <code className="text-white">{QUARANTINE_FOLDER_NAME}</code>. Nội dung file không bị sửa; loại nhầm thì khôi phục lại được.
           </p>
           {structure?.rawContainer?.kind === "archive" && (
             <p className="rounded-xl border border-amber-500/20 bg-amber-950/30 p-3 text-xs text-amber-200">
-              RAW đang nằm trong file nén nên không bị đụng tới. Nếu Studio yêu cầu RAW khớp JPG, hãy nén lại sau khi xoá.
+              RAW đang nằm trong file nén nên không bị đụng tới. Nếu Studio yêu cầu RAW khớp JPG, hãy nén lại sau khi loại ảnh.
             </p>
           )}
           {deleteError && <p role="alert" className="text-xs text-rose-300">{deleteError}</p>}
         </div>
+      </Dialog>
+
+      <Dialog
+        open={confirmEmpty}
+        onClose={() => setConfirmEmpty(false)}
+        dismissible={quarantineBusy === null}
+        size="sm"
+        title={`Xoá hẳn ${formatCount(quarantineCount)} file ảnh loại?`}
+        description="Xoá vĩnh viễn, không vào thùng rác, không hoàn tác"
+        icon={<TrashIcon size={18} />}
+        footer={
+          <>
+            <button type="button" onClick={() => setConfirmEmpty(false)} disabled={quarantineBusy !== null} className={ghostButtonClass}>
+              Hủy
+            </button>
+            <button
+              type="button"
+              onClick={handleEmptyQuarantine}
+              disabled={quarantineBusy !== null}
+              className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-rose-500 disabled:opacity-60"
+            >
+              {quarantineBusy === "empty" ? "Đang xoá…" : "Xoá vĩnh viễn"}
+            </button>
+          </>
+        }
+      >
+        <p className="text-sm text-zinc-300">
+          Toàn bộ thư mục <code className="text-white">{QUARANTINE_FOLDER_NAME}</code> trong “{inventory?.folderName}” sẽ bị
+          xoá khỏi máy. Chỉ làm khi đã chắc chắn không cần khôi phục ảnh nào.
+        </p>
       </Dialog>
 
       <PhotoPreview structure={structure} path={previewPath} onClose={() => setPreviewPath(null)} />

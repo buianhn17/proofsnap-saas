@@ -10,6 +10,13 @@ const ERROR_MESSAGES: Record<string, string> = {
   missing_refresh_token:
     "Không nhận được refresh_token từ Google. Vào https://myaccount.google.com/permissions gỡ quyền truy cập của app rồi đăng nhập lại.",
   oauth_failed: "Xác thực Google thất bại. Vui lòng thử lại.",
+  // Security sprint
+  invalid_state:
+    "Phiên đăng nhập không hợp lệ hoặc đã quá 10 phút. Vui lòng bấm “Đăng nhập bằng Google” lại từ trang này.",
+  drive_scope_missing:
+    "Bạn chưa cấp quyền Google Drive. LensProof cần quyền này để lưu ảnh album — hãy đăng nhập lại và tick ô cho phép Drive.",
+  email_not_verified: "Tài khoản Google này chưa xác minh email.",
+  access_denied: "Bạn đã huỷ đăng nhập với Google.",
 };
 
 const googleLoginUrl = `${import.meta.env.VITE_API_BASE_URL}/api/auth/google`;

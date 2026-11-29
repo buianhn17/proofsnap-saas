@@ -11,7 +11,7 @@ export interface SelectionContextValue {
   /** Hết hạn / bị khoá / đã hoàn tất: không thể đổi lựa chọn hay thêm ghi chú. */
   isReadOnly: boolean;
   expired: boolean;
-  hydrate: (selectedIds: string[], maxSelectable: number | null, completedAt: string | null) => void;
+  hydrate: (selectedIds: string[], maxSelectable?: number | null, completedAt?: string | null) => void;
   toggle: (photoId: string) => Promise<void>;
   complete: () => Promise<boolean>;
   reopen: () => Promise<boolean>;

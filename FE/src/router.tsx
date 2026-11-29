@@ -16,9 +16,7 @@ export const router = createBrowserRouter([
   // Lazy-load vì trang này kéo theo @mediapipe/tasks-vision, không nên tính vào bundle chính.
   {
     path: "/dev/culling-test",
-    lazy: async () => ({
-      Component: (await import("./pages/dev/CullingTestPage")).default,
-    }),
+    lazy: page(() => import("./pages/dev/CullingTestPage")),
   },
   {
     path: "/admin",
@@ -39,6 +37,7 @@ export const router = createBrowserRouter([
               { path: "albums/new", lazy: page(() => import("./pages/admin/CreateAlbumPage")) },
               { path: "albums/:albumId", lazy: page(() => import("./pages/admin/AlbumDetailPage")) },
               { path: "albums/:albumId/annotations", lazy: page(() => import("./pages/admin/AlbumAnnotationsPage")) },
+              { path: "albums/:albumId/post", lazy: page(() => import("./pages/admin/AlbumPostProductionPage")) },
               // Bàn giao Show Kỷ Yếu — chủ Studio tạo show, thợ ảnh/thợ quay nộp file
               { path: "shows", lazy: page(() => import("./pages/admin/StudioShowsPage")) },
               { path: "shows/:showId", lazy: page(() => import("./pages/admin/ShowDetailPage")) },
@@ -47,9 +46,7 @@ export const router = createBrowserRouter([
               // @mediapipe/tasks-vision qua culling worker, không nên tính vào bundle chính.
               {
                 path: "albums/:albumId/cull",
-                lazy: async () => ({
-                  Component: (await import("./pages/admin/AlbumCullPage")).default,
-                }),
+                lazy: page(() => import("./pages/admin/AlbumCullPage")),
               },
             ],
           },
@@ -57,17 +54,33 @@ export const router = createBrowserRouter([
       },
     ],
   },
+  // Sprint 5 — cổng làm việc của editor hậu kỳ (link riêng, không cần tài khoản).
+  {
+    path: "/e/:token",
+    element: <ClientLayout />,
+    children: [{ index: true, lazy: page(() => import("./pages/editor/EditorTaskPage")) }],
+  },
+  // Sprint 4 — link mời cá nhân: vào thẳng album, không cần PIN.
+  {
+    path: "/i/:token",
+    element: <ClientLayout />,
+    children: [{ index: true, lazy: page(() => import("./pages/client/InviteAcceptPage")) }],
+  },
   {
     path: "/a/:albumId",
-    element: <ClientLayout />,
     children: [
-      { index: true, lazy: page(() => import("./pages/client/AlbumAccessPage")) },
+      { element: <ClientLayout />, children: [{ index: true, lazy: page(() => import("./pages/client/AlbumAccessPage")) }] },
       {
         element: <ClientAlbumScope />,
-        children: [
-          { path: "gallery", lazy: page(() => import("./pages/client/AlbumGalleryPage")) },
-          { path: "face-search", lazy: page(() => import("./pages/client/FaceSearchPage")) },
-        ],
+        children: [{
+          element: <ClientLayout />,
+          children: [
+            { path: "gallery", lazy: page(() => import("./pages/client/AlbumGalleryPage")) },
+            { path: "face-search", lazy: page(() => import("./pages/client/FaceSearchPage")) },
+            { path: "edits", lazy: page(() => import("./pages/client/EditsReviewPage")) },
+            { path: "privacy", lazy: page(() => import("./pages/client/MyDataPage")) },
+          ],
+        }],
       },
     ],
   },

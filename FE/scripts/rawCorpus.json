@@ -1,0 +1,164 @@
+[
+ {
+  "make": "Canon",
+  "model": "EOS R6",
+  "ext": "cr3",
+  "mb": 5.03,
+  "sha": "74abb0a113d075ad9887a058082f40dd2a938c4813a08474d82356f11a027778",
+  "url": "https://raw.pixls.us/getfile.php/4659/nice/Canon - EOS R6 - 3:2.CR3",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Canon",
+  "model": "EOS R5",
+  "ext": "cr3",
+  "mb": 6.65,
+  "sha": "a5f4935e0331cc16003c0b1ab6c657272739e82175557aaae576e78a8262511b",
+  "url": "https://raw.pixls.us/getfile.php/4696/nice/Canon - EOS R5 - 3:2.CR3",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Canon",
+  "model": "EOS 90D",
+  "ext": "cr3",
+  "mb": 18.61,
+  "sha": "c8c918b2d1a53e64d7d5009ebac89a920dbba5f766c2f396bb4ec95312b21034",
+  "url": "https://raw.pixls.us/getfile.php/4650/nice/Canon - EOS 90D - 3:2.CR3",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Canon",
+  "model": "EOS 5D Mark IV",
+  "ext": "cr2",
+  "mb": 14.51,
+  "sha": "25d928f9e9a65525ac796bdff13e93b7b36b627568d7a17338e12dc44424078a",
+  "url": "https://raw.pixls.us/getfile.php/981/nice/Canon - EOS 5D Mark IV - sRAW2 (sRAW) (3:2).CR2",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Nikon",
+  "model": "Z 6",
+  "ext": "nef",
+  "mb": 12.88,
+  "sha": "f0ab08da469ee205f2bc08efd9005778c64cdcb064893cee03768e32e5da1a36",
+  "url": "https://raw.pixls.us/getfile.php/3587/nice/Nikon - Z 6 - 12bit 12bit compressed (3:2).NEF",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Nikon",
+  "model": "D850",
+  "ext": "nef",
+  "mb": 22.0,
+  "sha": "31b7fe298a5c91694c6ca8b3284a0a016e572a02c3964b502d4732e8e9283da8",
+  "url": "https://raw.pixls.us/getfile.php/1835/nice/Nikon - D850 - 12bit 12bit compressed (Lossless) (3:2).NEF",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Sony",
+  "model": "ILCE-7M3",
+  "ext": "arw",
+  "mb": 24.44,
+  "sha": "3ae2ff75cfa7240d0b4458f662afd28665c5fd1e83d230ac73f5ad69d3df8592",
+  "url": "https://raw.pixls.us/getfile.php/2415/nice/Sony - ILCE-7M3 - 12bit 12bit compressed (3:2).ARW",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Fujifilm",
+  "model": "X-T3",
+  "ext": "raf",
+  "mb": 26.05,
+  "sha": "95b33021160b239ceb1a09d46a1b29cb60cb7dd47581feb126b337c219091754",
+  "url": "https://raw.pixls.us/getfile.php/2783/nice/Fujifilm - X-T3 - 14bit 14bit compressed (3:2).RAF",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Fujifilm",
+  "model": "X-T4",
+  "ext": "raf",
+  "mb": 25.72,
+  "sha": "871836938ffa695f4c41765ddb107c2703ce755f7f3ced7e10f9e04746f1734e",
+  "url": "https://raw.pixls.us/getfile.php/3918/nice/Fujifilm - X-T4 - 14bit 14bit compressed (3:2).RAF",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Panasonic",
+  "model": "DC-S5",
+  "ext": "rw2",
+  "mb": 34.33,
+  "sha": "350f4ad0839383b3e7bcb0feb2dda827fc81e97ab59917df2a1d824bb979234d",
+  "url": "https://raw.pixls.us/getfile.php/4096/nice/Panasonic - DC-S5 - 3:2.RW2",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Panasonic",
+  "model": "DC-GH5",
+  "ext": "rw2",
+  "mb": 23.08,
+  "sha": "56d0e3ad08c662c59763502c18fe9519918baae3a25f4d4242d09df7fa2db6a2",
+  "url": "https://raw.pixls.us/getfile.php/1516/nice/Panasonic - DC-GH5 - 3:2.RW2",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Olympus",
+  "model": "E-M1MarkII",
+  "ext": "orf",
+  "mb": 16.46,
+  "sha": "0b433019e5fa61548d7eb0eb7bb90894251542c056da72355202382696d0ceb8",
+  "url": "https://raw.pixls.us/getfile.php/1993/nice/Olympus - E-M1MarkII - 16bit (4:3).ORF",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Pentax",
+  "model": "K-1",
+  "ext": "pef",
+  "mb": 44.72,
+  "sha": "068c902e7b38ac31c7c6eca5c55f69ca395ec6aa7170489281b692a893d0fee9",
+  "url": "https://raw.pixls.us/getfile.php/2469/nice/Pentax - K-1 - 14bit (3:2).PEF",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Apple",
+  "model": "iPhone 12 Pro",
+  "ext": "dng",
+  "mb": 27.84,
+  "sha": "e91e77a4533ed7cce551d83330676ea5c47dd5e55fb38adda7819366afdbdfc2",
+  "url": "https://raw.pixls.us/getfile.php/4264/nice/Apple - iPhone 12 Pro - 8bit (4:3).DNG",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Hasselblad",
+  "model": "X1D",
+  "ext": "3fr",
+  "mb": 105.27,
+  "sha": "395acb2c706dc10270c58ec261e42a5e36f6ac8c39d2a767e86e83648aa318a3",
+  "url": "https://raw.pixls.us/getfile.php/2058/nice/Hasselblad - X1D - 16bit (4:3).3FR",
+  "embeddedJpeg": false
+ },
+ {
+  "make": "Sigma",
+  "model": "fp",
+  "ext": "dng",
+  "mb": 2.09,
+  "sha": "80ae0b8fdce3f58286fc194513c6ec0080ab07caca753408b00ca72c90e5ad0c",
+  "url": "https://raw.pixls.us/getfile.php/7280/nice/Sigma - fp - 8bit (16:9).DNG",
+  "embeddedJpeg": false
+ },
+ {
+  "make": "Nikon",
+  "model": "Z 9",
+  "ext": "nef",
+  "mb": 23.69,
+  "sha": "be91bac25573adf7ec6320a542105d87b4fb9c956d7b620ec90d57ac2ae6c3f0",
+  "url": "https://raw.pixls.us/getfile.php/5148/nice/Nikon - Z 9 - 8bit 8bit compressed (3:2).NEF",
+  "embeddedJpeg": true
+ },
+ {
+  "make": "Canon",
+  "model": "EOS R7",
+  "ext": "cr3",
+  "mb": 12.88,
+  "sha": "10a18e3f01ca9cd93408496d3853388ef140830548bfeed4237e40f967eb9d5c",
+  "url": "https://raw.pixls.us/getfile.php/5634/nice/Canon - EOS R7 - 3:2.CR3",
+  "embeddedJpeg": true
+ }
+]

@@ -22,7 +22,12 @@ function crossOriginIsolationForCullingTest(): Plugin {
     // Worker nén ảnh trước khi upload cũng được tạo từ tài liệu đã isolate (trang Cull điều
     // hướng SPA sang trang album) nên script của nó cũng phải mang COEP, nếu không bị chặn.
     url.includes('/lib/upload/') ||
-    url.includes('uploadPrep.worker')
+    url.includes('uploadPrep.worker') ||
+    // Sprint 1 — LibRaw (giải mã RAW dự phòng) tự tạo Worker + nạp .wasm từ trong worker của
+    // trang Cull/upload: dev phục vụ từ node_modules/libraw-wasm, bản build đặt tên worker-*.js.
+    url.includes('/libraw-wasm/') ||
+    url.includes('/lib/raw/') ||
+    /\/assets\/(worker|libraw)-[^/]*\.(js|wasm)/.test(url)
 
   const setHeaders = (req: { url?: string }, res: { setHeader: (k: string, v: string) => void }, next: () => void) => {
     if (req.url && shouldIsolate(req.url)) {
@@ -51,5 +56,8 @@ export default defineConfig({
     // worker đang khởi tạo chết giữa chừng và lượt phân tích treo. Khai báo trước để dep
     // được pre-bundle ngay lúc khởi động dev server.
     include: ['onnxruntime-web/webgpu'],
+    // libraw-wasm tự tạo Worker bằng new URL("./worker.js", import.meta.url) — pre-bundle làm
+    // sai đường dẫn đó, nên để Vite phục vụ nguyên bản từ node_modules.
+    exclude: ['libraw-wasm'],
   },
 })

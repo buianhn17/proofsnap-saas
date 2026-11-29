@@ -258,4 +258,40 @@ router.post("/shows/:showId/submit", studioShowController.submit);
  */
 router.patch("/submissions/:submissionId/review", studioShowController.review);
 
+/**
+ * @swagger
+ * /api/studio/shows/{showId}/settings:
+ *   patch:
+ *     summary: Cài đặt bàn giao của show (chủ Studio) — mẫu tên file nén RAW
+ *     description: |
+ *       Sau khi lọc ảnh, trình duyệt của thợ đóng gói RAW còn giữ thành 1 file .zip, tên dựng từ
+ *       mẫu này. Biến dùng được: {ngay} {tho} {vai_tro} {so_file} {lop} {truong} {ma_show}.
+ *       Gửi null hoặc chuỗi rỗng để quay về mẫu mặc định. Không cần ghi đuôi .zip.
+ *     tags: [Studio]
+ *     parameters:
+ *       - in: path
+ *         name: showId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [raw_zip_name_template]
+ *             properties:
+ *               raw_zip_name_template: { type: string, nullable: true, maxLength: 160, example: "{ngay} {tho} {vai_tro} {lop} - RAW" }
+ *     responses:
+ *       200:
+ *         description: Show sau khi cập nhật
+ *       400:
+ *         description: Mẫu chứa ký tự cấm hoặc biến lạ (INVALID_RAW_ZIP_NAME_TEMPLATE)
+ *       403:
+ *         description: Không phải chủ Studio (STUDIO_OWNER_ONLY)
+ *       404:
+ *         description: Không tìm thấy show (SHOW_NOT_FOUND)
+ */
+router.patch("/shows/:showId/settings", studioShowController.updateSettings);
+
 module.exports = router;

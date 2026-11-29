@@ -5,6 +5,21 @@ const { createApp } = require("./app");
 const { runMigrations } = require("./config/migrations");
 const { resumePendingFaceIndex } = require("./services/faceIndexQueue");
 const { startDeadlineJob } = require("./services/deadlineJob");
+const { purgeExpiredPersonalData } = require("./models/privacyModel");
+
+// Security sprint — lưu giữ dữ liệu tối thiểu: chạy 1 lần lúc khởi động rồi mỗi 24 giờ.
+function startRetentionJob() {
+  const run = () =>
+    purgeExpiredPersonalData()
+      .then(({ consentLogsAnonymised, selfieSearchesDeleted }) => {
+        if (consentLogsAnonymised + selfieSearchesDeleted > 0) {
+          console.log(`Lưu giữ dữ liệu: ẩn danh ${consentLogsAnonymised} nhật ký đồng ý, xoá ${selfieSearchesDeleted} lượt tìm selfie cũ`);
+        }
+      })
+      .catch((err) => console.error("Lỗi job lưu giữ dữ liệu:", err.message));
+  run();
+  setInterval(run, 24 * 60 * 60 * 1000).unref();
+}
 
 loadEnv();
 
@@ -28,6 +43,7 @@ async function start() {
     console.log(`LensProof backend đang lắng nghe tại http://localhost:${PORT}`);
     // Mục 5.2 — tự khoá album khi hết hạn chọn ảnh (không chờ khách gọi API).
     startDeadlineJob();
+    startRetentionJob();
     // Ảnh upload xong nhưng chưa trích xong embedding khuôn mặt ở lần chạy trước.
     resumePendingFaceIndex()
       .then((count) => {

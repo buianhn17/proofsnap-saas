@@ -4,7 +4,7 @@
 import type { ReactNode } from "react";
 import { Link, NavLink } from "react-router-dom";
 
-export interface TabItem {
+interface TabItem {
   to: string;
   label: string;
   icon: ReactNode;
@@ -14,8 +14,6 @@ export interface TabItem {
   isActive?: boolean;
   end?: boolean;
 }
-
-export const TAB_BAR_HEIGHT = "calc(3.25rem + env(safe-area-inset-bottom))";
 
 function tabClass(active: boolean) {
   return `relative flex h-full flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium tracking-tight transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-400 ${

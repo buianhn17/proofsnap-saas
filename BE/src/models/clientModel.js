@@ -13,15 +13,17 @@ function normalizePhone(phone) {
 // hóa — không dùng để đăng nhập, chỉ để thỏa mãn schema và khớp đúng khách
 // quay lại theo cùng SĐT. account.clients chỉ được tạo lúc khách bấm tim lần
 // đầu (không tạo khi chỉ xem ảnh) — đúng theo ghi chú trong lensproof_schema.sql.
-async function findOrCreateClientAccount({ name, phone }) {
+async function findOrCreateClientAccount({ name, phone }, db = pool) {
   const normalizedPhone = normalizePhone(phone);
   const email = `${normalizedPhone}@client.lensproof.local`;
   const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
 
-  const result = await pool.query(
+  // The supplied name initializes the account. Its phone number alone cannot rename it.
+  const result = await db.query(
     `INSERT INTO client_accounts (email, password_hash, full_name, phone_number)
      VALUES ($1, $2, $3, $4)
-     ON CONFLICT (email) DO UPDATE SET full_name = EXCLUDED.full_name
+     ON CONFLICT (email) DO UPDATE
+       SET full_name = client_accounts.full_name
      RETURNING id, email, full_name, phone_number`,
     [email, passwordHash, name, normalizedPhone]
   );
@@ -43,22 +45,56 @@ async function findClientAccountByPhone(phone) {
 
 async function findClient({ albumId, clientAccountId }) {
   const result = await pool.query(
-    `SELECT id, album_id, client_account_id, face_search_consent_at, is_minor_flagged
+    `SELECT id, album_id, client_account_id, face_search_consent_at, is_minor_flagged, group_id, invite_id,
+            access_key_hash
      FROM clients WHERE album_id = $1 AND client_account_id = $2`,
     [albumId, clientAccountId]
   );
   return result.rows[0] || null;
 }
 
-async function findOrCreateClient({ albumId, clientAccountId }) {
-  const result = await pool.query(
-    `INSERT INTO clients (album_id, client_account_id)
-     VALUES ($1, $2)
-     ON CONFLICT (album_id, client_account_id) DO UPDATE SET album_id = EXCLUDED.album_id
-     RETURNING id, album_id, client_account_id, face_search_consent_at, is_minor_flagged`,
-    [albumId, clientAccountId]
+/** Sprint 4 — khách vào qua link mời: gắn nhóm + link (không ghi đè bằng null nếu vào lại bằng PIN). */
+/**
+ * accessKeyHash: khoá thiết bị tạo ra bản ghi (gắn ngay khi tạo). Bản ghi đã gắn thiết bị khác
+ * không được cập nhật (trả undefined), trừ khi rebindDevice (link mời gắn sẵn SĐT).
+ */
+async function findOrCreateClient({
+  albumId,
+  clientAccountId,
+  groupId = null,
+  inviteId = null,
+  accessKeyHash = null,
+  rebindDevice = false,
+}, db = pool) {
+  const result = await db.query(
+    `INSERT INTO clients (album_id, client_account_id, group_id, invite_id, access_key_hash)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (album_id, client_account_id) DO UPDATE
+       SET group_id = COALESCE(EXCLUDED.group_id, clients.group_id),
+           invite_id = COALESCE(EXCLUDED.invite_id, clients.invite_id),
+           access_key_hash = CASE WHEN $6::boolean THEN EXCLUDED.access_key_hash
+                                  ELSE COALESCE(clients.access_key_hash, EXCLUDED.access_key_hash) END
+     WHERE $6::boolean OR clients.access_key_hash IS NULL
+       OR clients.access_key_hash = EXCLUDED.access_key_hash
+     RETURNING id, album_id, client_account_id, face_search_consent_at, is_minor_flagged, group_id, invite_id,
+               access_key_hash`,
+    [albumId, clientAccountId, groupId, inviteId, accessKeyHash, rebindDevice]
   );
   return result.rows[0];
+}
+
+/** Bản ghi cũ (trước khi có khoá thiết bị): thiết bị đầu tiên quay lại nhận quyền. */
+async function claimAccessKey(clientId, accessKeyHash) {
+  const result = await pool.query(
+    "UPDATE clients SET access_key_hash = $2 WHERE id = $1 AND access_key_hash IS NULL RETURNING id",
+    [clientId, accessKeyHash]
+  );
+  return result.rowCount > 0;
+}
+
+/** PTG cho phép thiết bị mới: bỏ gắn khoá, thiết bị kế tiếp dùng SĐT này sẽ nhận quyền. */
+async function resetAccessKey(clientId) {
+  await pool.query("UPDATE clients SET access_key_hash = NULL WHERE id = $1", [clientId]);
 }
 
 class SelectionLimitError extends Error {
@@ -79,7 +115,7 @@ class SelectionLimitError extends Error {
  * Bỏ chọn luôn được phép (kể cả khi PTG vừa hạ hạn mức xuống thấp hơn số đã chọn).
  * @returns {Promise<{ selected: boolean, selectedCount: number, maxSelectable: number|null }>}
  */
-async function toggleSelection({ albumId, clientId, photoId }) {
+async function toggleSelection({ albumId, clientId, photoId, groupId = null }) {
   const db = await pool.connect();
   try {
     await db.query("BEGIN");
@@ -88,16 +124,35 @@ async function toggleSelection({ albumId, clientId, photoId }) {
       [albumId]
     );
     await db.query("SELECT id FROM clients WHERE id = $1 FOR UPDATE", [clientId]);
-    const maxSelectable = album.rows[0]?.max_selectable_photos ?? null;
+    let maxSelectable = album.rows[0]?.max_selectable_photos ?? null;
 
-    const deleted = await db.query(
-      "DELETE FROM selections WHERE client_id = $1 AND photo_id = $2 RETURNING id",
-      [clientId, photoId]
-    );
-    const countResult = await db.query(
-      "SELECT count(*)::int AS n FROM selections WHERE client_id = $1",
-      [clientId]
-    );
+    // Sprint 4 — chọn theo NHÓM: khoá dòng nhóm để các thành viên bấm cùng lúc chạy tuần tự;
+    // danh sách là CHUNG — bỏ chọn xoá lựa chọn của mọi thành viên, hạn mức tính trên số ảnh
+    // khác nhau của cả nhóm (hạn mức riêng của nhóm ưu tiên hơn hạn mức album).
+    if (groupId) {
+      const group = await db.query(
+        "SELECT max_selectable_photos FROM selection_groups WHERE id = $1 FOR UPDATE",
+        [groupId]
+      );
+      maxSelectable = group.rows[0]?.max_selectable_photos ?? maxSelectable;
+    }
+    const deleted = groupId
+      ? await db.query(
+          `DELETE FROM selections s USING clients c
+           WHERE s.client_id = c.id AND c.group_id = $1 AND s.photo_id = $2 RETURNING s.id`,
+          [groupId, photoId]
+        )
+      : await db.query(
+          "DELETE FROM selections WHERE client_id = $1 AND photo_id = $2 RETURNING id",
+          [clientId, photoId]
+        );
+    const countResult = groupId
+      ? await db.query(
+          `SELECT count(DISTINCT s.photo_id)::int AS n FROM selections s
+           JOIN clients c ON c.id = s.client_id WHERE c.group_id = $1`,
+          [groupId]
+        )
+      : await db.query("SELECT count(*)::int AS n FROM selections WHERE client_id = $1", [clientId]);
     let selectedCount = countResult.rows[0].n;
 
     if (deleted.rows.length > 0) {
@@ -119,12 +174,21 @@ async function toggleSelection({ albumId, clientId, photoId }) {
   }
 }
 
-/** Mốc khách xác nhận hoàn tất chọn ảnh (null nếu chưa hoặc đã mở lại). */
-async function findCompletion(clientId) {
-  const result = await pool.query(
-    "SELECT completed_at, auto_locked FROM album_client_completions WHERE client_id = $1",
-    [clientId]
-  );
+/** Mốc khách xác nhận hoàn tất chọn ảnh (null nếu chưa hoặc đã mở lại). Chọn theo nhóm:
+ * 1 thành viên gửi là cả nhóm đã gửi (danh sách chung). */
+async function findCompletion(clientId, groupId = null) {
+  const result = groupId
+    ? await pool.query(
+        `SELECT acc.completed_at, acc.auto_locked FROM album_client_completions acc
+         JOIN clients c ON c.id = acc.client_id
+         WHERE c.group_id = $1 AND acc.completed_at IS NOT NULL
+         ORDER BY acc.completed_at DESC LIMIT 1`,
+        [groupId]
+      )
+    : await pool.query(
+        "SELECT completed_at, auto_locked FROM album_client_completions WHERE client_id = $1",
+        [clientId]
+      );
   return result.rows[0]?.completed_at ? result.rows[0] : null;
 }
 
@@ -141,19 +205,50 @@ async function markCompleted(clientId) {
 }
 
 /** Khách mở lại để sửa lựa chọn (chỉ khi album chưa hết hạn/khoá — kiểm tra ở route). */
-async function reopenCompletion(clientId) {
+async function reopenCompletion(clientId, groupId = null) {
+  if (groupId) {
+    await pool.query(
+      `UPDATE album_client_completions acc SET completed_at = NULL
+       FROM clients c WHERE c.id = acc.client_id AND c.group_id = $1`,
+      [groupId]
+    );
+    return;
+  }
   await pool.query("UPDATE album_client_completions SET completed_at = NULL WHERE client_id = $1", [clientId]);
 }
 
-/** Id các ảnh khách này đã thả tim trong album (để Client Portal hiện lại trạng thái sau khi tải lại trang). */
-async function listSelectedPhotoIds(clientId) {
-  const result = await pool.query("SELECT photo_id FROM selections WHERE client_id = $1", [clientId]);
+/** Id các ảnh khách này đã thả tim trong album (để Client Portal hiện lại trạng thái sau khi tải lại trang).
+ * Chọn theo nhóm: ảnh do bất kỳ thành viên nào trong nhóm chọn. */
+async function listSelectedPhotoIds(clientId, groupId = null) {
+  const result = groupId
+    ? await pool.query(
+        `SELECT DISTINCT s.photo_id FROM selections s JOIN clients c ON c.id = s.client_id WHERE c.group_id = $1`,
+        [groupId]
+      )
+    : await pool.query("SELECT photo_id FROM selections WHERE client_id = $1", [clientId]);
   return result.rows.map((row) => row.photo_id);
+}
+
+/** Sprint 4 — ai trong nhóm đã chọn ảnh nào: Map photo_id -> [tên]. */
+async function listGroupSelectors(groupId) {
+  const result = await pool.query(
+    `SELECT s.photo_id, ca.full_name FROM selections s
+     JOIN clients c ON c.id = s.client_id
+     JOIN client_accounts ca ON ca.id = c.client_account_id
+     WHERE c.group_id = $1 ORDER BY s.selected_at`,
+    [groupId]
+  );
+  const map = new Map();
+  for (const row of result.rows) {
+    if (!map.has(row.photo_id)) map.set(row.photo_id, []);
+    map.get(row.photo_id).push(row.full_name);
+  }
+  return map;
 }
 
 // Bước 3.1 — set mốc đồng ý lần đầu (idempotent: không ghi đè nếu đã đồng ý từ trước, giữ
 // đúng thời điểm đồng ý ĐẦU TIÊN làm bằng chứng). Log chi tiết từng lần xác nhận (kể cả xác
-// nhận lại) nằm ở face_search_consent_logs — xem recordFaceSearchConsentLog bên dưới.
+// nhận lại) được ghi riêng qua privacyModel.recordConsentEvent().
 async function setFaceSearchConsent(clientId) {
   const result = await pool.query(
     `UPDATE clients SET face_search_consent_at = COALESCE(face_search_consent_at, now())
@@ -189,36 +284,16 @@ async function revokeFaceSearchConsent(clientId) {
   return result.rows[0] || null;
 }
 
-async function recordFaceSearchConsentLog({ clientId, ipAddress, userAgent }) {
-  await pool.query(
-    `INSERT INTO face_search_consent_logs (client_id, ip_address, user_agent) VALUES ($1, $2, $3)`,
-    [clientId, ipAddress || null, userAgent || null]
-  );
-}
-
-async function findClientById(clientId) {
-  const result = await pool.query(
-    "SELECT id, album_id, client_account_id, face_search_consent_at, is_minor_flagged FROM clients WHERE id = $1",
-    [clientId]
-  );
-  return result.rows[0] || null;
-}
-
-async function recordSelfieSearch({ clientId, matchedPhotoCount }) {
-  await pool.query(
-    "INSERT INTO client_selfie_searches (client_id, matched_photo_count) VALUES ($1, $2)",
-    [clientId, matchedPhotoCount]
-  );
-}
-
 async function listSelectionsForAlbum(albumId) {
   const result = await pool.query(
     `SELECT
        s.id, s.photo_id, s.selected_at,
-       ca.full_name AS client_name, ca.phone_number AS client_phone
+       ca.full_name AS client_name, ca.phone_number AS client_phone,
+       c.group_id, g.name AS group_name
      FROM selections s
      JOIN clients c ON c.id = s.client_id
      JOIN client_accounts ca ON ca.id = c.client_account_id
+     LEFT JOIN selection_groups g ON g.id = c.group_id
      WHERE c.album_id = $1
      ORDER BY s.selected_at DESC`,
     [albumId]
@@ -229,11 +304,13 @@ async function listSelectionsForAlbum(albumId) {
 module.exports = {
   findOrCreateClientAccount,
   findOrCreateClient,
+  claimAccessKey,
+  resetAccessKey,
   findClientAccountByPhone,
   findClient,
-  findClientById,
   toggleSelection,
   listSelectedPhotoIds,
+  listGroupSelectors,
   findCompletion,
   markCompleted,
   reopenCompletion,
@@ -242,6 +319,4 @@ module.exports = {
   setFaceSearchConsent,
   setMinorFlagged,
   revokeFaceSearchConsent,
-  recordFaceSearchConsentLog,
-  recordSelfieSearch,
 };
