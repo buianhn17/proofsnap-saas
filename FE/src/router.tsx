@@ -14,10 +14,10 @@ export const router = createBrowserRouter([
   // Trang thử nghiệm nội bộ Bước 1.3 (AI culling) — cố ý không nằm trong AdminLayout/nav,
   // chỉ truy cập trực tiếp qua URL khi cần chạy thử nghiệm/calibrate ngưỡng.
   // Lazy-load vì trang này kéo theo @mediapipe/tasks-vision, không nên tính vào bundle chính.
-  {
+  ...(import.meta.env.DEV ? [{
     path: "/dev/culling-test",
     lazy: page(() => import("./pages/dev/CullingTestPage")),
-  },
+  }] : []),
   {
     path: "/admin",
     element: <AdminAuthScope />,

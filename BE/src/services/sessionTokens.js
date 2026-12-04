@@ -2,7 +2,7 @@
 //  - role = "photographer": token khách (role "client") dùng chung JWT_SECRET không còn lọt
 //    qua requireAuth của trang quản trị.
 //  - Chỉ chấp nhận HS256 (chặn đổi thuật toán).
-//  - jti + danh sách thu hồi trong Redis: "Đăng xuất" vô hiệu hoá ĐÚNG token đó phía server
+//  - jti + danh sách thu hồi trong PostgreSQL: "Đăng xuất" vô hiệu hoá ĐÚNG token đó phía server
 //    (trước đây chỉ xoá cookie — ai đã sao được token vẫn dùng tiếp tới 7 ngày).
 //  - sv (session_version): "Đăng xuất mọi thiết bị" tăng số này -> mọi token cũ hết hiệu lực.
 const crypto = require("node:crypto");
@@ -11,8 +11,6 @@ const pool = require("../config/db");
 const redis = require("../config/redis");
 
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
-const VERSION_CACHE_MS = 30_000;
-const versionCache = new Map();
 
 function signPhotographerSession(photographer) {
   return jwt.sign(
@@ -36,22 +34,12 @@ function sessionCookieOptions() {
   };
 }
 
-async function currentSessionVersion(photographerId) {
-  const cached = versionCache.get(photographerId);
-  if (cached && Date.now() - cached.at < VERSION_CACHE_MS) return cached.version;
-  const result = await pool.query("SELECT session_version FROM photographers WHERE id = $1", [photographerId]);
-  const version = result.rows[0]?.session_version ?? null;
-  versionCache.set(photographerId, { version, at: Date.now() });
-  return version;
-}
-
-async function isRevoked(jti) {
-  if (!jti) return false;
+// Redis retains the revocations written by older deployments until their original TTL.
+async function wasRevokedBeforeMigration(jti) {
+  if (!jti || redis.status !== "ready") return false;
   try {
     return (await redis.exists(`revoked_session:${jti}`)) === 1;
-  } catch (error) {
-    // Redis lỗi: không chặn cả trang quản trị; "đăng xuất mọi thiết bị" (sv) vẫn có hiệu lực.
-    console.error("Không kiểm tra được danh sách phiên đã thu hồi:", error.message);
+  } catch {
     return false;
   }
 }
@@ -68,17 +56,30 @@ async function verifyPhotographerSession(token) {
     return null;
   }
   if (!payload.photographerId || (payload.role && payload.role !== "photographer")) return null;
-  const version = await currentSessionVersion(payload.photographerId);
-  if (version === null || (payload.sv ?? 1) !== version) return null;
-  if (await isRevoked(payload.jti)) return null;
+  const { rows: [session] } = await pool.query(
+    `SELECT session_version,
+            EXISTS (SELECT 1 FROM revoked_photographer_sessions WHERE jti = $2 AND expires_at > now()) AS revoked
+       FROM photographers WHERE id = $1`,
+    [payload.photographerId, payload.jti ?? null]
+  );
+  if (!session || (payload.sv ?? 1) !== session.session_version || session.revoked) return null;
+  if (await wasRevokedBeforeMigration(payload.jti)) return null;
   return payload;
 }
 
 /** Đăng xuất thiết bị hiện tại: thu hồi đúng token này tới khi nó tự hết hạn. */
 async function revokeSession(payload) {
   if (!payload?.jti || !payload.exp) return;
-  const ttl = payload.exp - Math.floor(Date.now() / 1000);
-  if (ttl > 0) await redis.set(`revoked_session:${payload.jti}`, "1", "EX", ttl).catch(() => {});
+  if (payload.exp <= Math.floor(Date.now() / 1000)) return;
+  await pool.query(
+    `INSERT INTO revoked_photographer_sessions (jti, expires_at)
+     VALUES ($1, to_timestamp($2)) ON CONFLICT (jti) DO NOTHING`,
+    [payload.jti, payload.exp]
+  );
+}
+
+async function purgeExpiredRevocations() {
+  await pool.query("DELETE FROM revoked_photographer_sessions WHERE expires_at <= now()");
 }
 
 /** Đăng xuất mọi thiết bị. */
@@ -87,7 +88,6 @@ async function bumpSessionVersion(photographerId) {
     "UPDATE photographers SET session_version = session_version + 1, updated_at = now() WHERE id = $1 RETURNING session_version",
     [photographerId]
   );
-  versionCache.delete(photographerId);
   return result.rows[0]?.session_version ?? null;
 }
 
@@ -96,6 +96,7 @@ module.exports = {
   sessionCookieOptions,
   verifyPhotographerSession,
   revokeSession,
+  purgeExpiredRevocations,
   bumpSessionVersion,
   SESSION_TTL_SECONDS,
 };

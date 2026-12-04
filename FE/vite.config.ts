@@ -50,6 +50,7 @@ function crossOriginIsolationForCullingTest(): Plugin {
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), tailwindcss(), crossOriginIsolationForCullingTest()],
+  build: { sourcemap: false },
   optimizeDeps: {
     // Chỉ culling.worker.ts import onnxruntime-web — bộ quét dep của Vite không đi vào
     // worker nên lần đầu phân tích Vite mới phát hiện dep mới, tối ưu lại rồi reload: các

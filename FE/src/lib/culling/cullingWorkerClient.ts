@@ -4,8 +4,7 @@
 //
 // Chạy 1 POOL nhiều worker song song (mỗi worker 1 FaceLandmarker riêng) với hàng đợi
 // work-stealing: worker nào xong ảnh thì lấy ảnh kế tiếp, nên ảnh nặng/nhẹ xen kẽ không làm
-// worker nào ngồi chờ. Mỗi worker giữ sẵn 2 ảnh "đang bay" để phần decode bất đồng bộ của
-// ảnh sau chạy chồng lên phần tính toán đồng bộ (phát hiện mặt, Laplacian) của ảnh trước.
+// worker nào ngồi chờ. Mỗi worker chỉ xử lý một ảnh tại một thời điểm.
 
 import type { LocalPhotoFile } from "../localPhotoFile";
 import type {
@@ -22,25 +21,15 @@ import type {
 } from "./cullingWorkerProtocol";
 import { errorItemResult } from "./errorItemResult";
 
-const JOBS_IN_FLIGHT_PER_WORKER = 2;
-// Trần số worker: mỗi worker tốn ~150-250MB (WASM runtime + 2 model + canvas 2000px) và 1
-// WebGPU device cho SCRFD. Phần lớn việc mỗi ảnh là CPU (decode, landmark MediaPipe chạy CPU,
-// đo nét, encode JPEG thumbnail/preview); GPU chỉ chạy SCRFD. Đo trên máy 16 luồng (160 ảnh
-// 24MP): 8 worker 15.2 ảnh/s, 12 worker 16.3, 15 worker 16.3 (CPU ~75%) — quá 12 không nhanh
-// thêm vì tranh decode/GPU process của Chrome, chỉ tốn thêm RAM.
+// Mỗi worker giữ bộ model riêng và có thể giải mã ảnh gốc để dò mặt nhỏ.
 const MAX_POOL_SIZE = 12;
-// Phần luồng CPU dành cho worker — chừa lại cho main thread/UI, luồng decode ảnh và GPU
-// process của trình duyệt.
-const POOL_THREAD_SHARE = 0.75;
 
-/** Số worker mặc định: ~3/4 số luồng CPU, giới hạn theo RAM (navigator.deviceMemory —
- * Chrome báo tối đa 8GB) và MAX_POOL_SIZE. */
 export function defaultPoolSize(): number {
   if (typeof navigator === "undefined") return 2;
   const threads = navigator.hardwareConcurrency || 2;
-  const memoryGb = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8;
-  const byMemory = memoryGb < 4 ? 2 : memoryGb < 8 ? 4 : MAX_POOL_SIZE;
-  return Math.max(1, Math.min(MAX_POOL_SIZE, byMemory, Math.round(threads * POOL_THREAD_SHARE)));
+  const memoryGb = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  const byMemory = memoryGb === undefined ? 2 : memoryGb < 4 ? 1 : memoryGb < 8 ? 2 : 3;
+  return Math.max(1, Math.min(byMemory, Math.floor(threads / 2)));
 }
 
 interface PooledWorker {
@@ -222,9 +211,7 @@ export function runCullingTestInWorker(
       }
     }
 
-    await Promise.all(
-      workers.flatMap((w) => Array.from({ length: JOBS_IN_FLIGHT_PER_WORKER }, () => drain(w)))
-    );
+    await Promise.all(workers.map(drain));
 
     const totalElapsedMs = performance.now() - startedAt;
     return {

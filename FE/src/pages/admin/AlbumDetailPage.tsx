@@ -5,17 +5,12 @@ import {
   useRef,
   useState,
   type DragEvent,
-  type FormEvent,
 } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { api } from "../../lib/api";
 import { getErrorMessage } from "../../lib/errors";
-import { PIN_PATTERN } from "../../lib/validation";
 import { useFocusTrap } from "../../lib/useFocusTrap";
-import {
-  COMPRESSION_PRESETS,
-  getPresetLabel,
-} from "../../lib/compressionPresets";
+import { COMPRESSION_PRESETS, getPresetLabel } from "../../lib/compressionPresets";
 import type { Album, Photo } from "../../lib/types";
 import { useEscapeKey } from "../../lib/useEscapeKey";
 import PhotoUploadPanel, {
@@ -23,14 +18,12 @@ import PhotoUploadPanel, {
   type UploadQueueItem,
 } from "../../components/PhotoUploadPanel";
 import LocalFolderPicker from "../../components/LocalFolderPicker";
-import SwitchField from "../../components/SwitchField";
+import AlbumSettingsDialog from "../../components/AlbumSettingsDialog";
 import AlbumSharingPanel from "../../components/AlbumSharingPanel";
 import {
-  STORAGE_POLICIES,
   policyStoresJpg,
   policyStoresRaw,
   storagePolicyLabel,
-  type StoragePolicy,
 } from "../../lib/storagePolicy";
 import AlbumCameraSync from "../../components/AlbumCameraSync";
 import { UsersIcon } from "../../components/Icons";
@@ -60,15 +53,6 @@ function formatDateTime(value: string | null) {
     year: "numeric",
   });
 }
-
-function toDatetimeLocalValue(iso: string) {
-  const d = new Date(iso);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-const modalInputClass =
-  "w-full rounded-xl border border-white/10 bg-zinc-900/80 px-4 py-2.5 text-sm text-white placeholder:text-zinc-500 focus-visible:border-indigo-500 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500 [color-scheme:dark]";
 
 interface AlbumDetailLocationState {
   keptUploadItems?: UploadQueueItem[];
@@ -101,31 +85,26 @@ export default function AlbumDetailPage() {
   // Quick preview lightbox
   const [previewPhoto, setPreviewPhoto] = useState<Photo | null>(null);
 
-  // Edit album modal state
   const [isEditing, setIsEditing] = useState(false);
-  useEscapeKey(() => setPreviewPhoto(null), previewPhoto !== null);
-  useEscapeKey(() => setIsEditing(false), isEditing);
+  const [saveNotice, setSaveNotice] = useState(false);
+  const sharingDetails = useRef<HTMLDetailsElement>(null);
   const previewDialogRef = useRef<HTMLDivElement>(null);
-  const editDialogRef = useRef<HTMLDivElement>(null);
+  useEscapeKey(() => setPreviewPhoto(null), previewPhoto !== null);
   useFocusTrap(previewDialogRef, previewPhoto !== null);
-  useFocusTrap(editDialogRef, isEditing);
-  const [isSaving, setIsSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editPinEnabled, setEditPinEnabled] = useState(true);
-  const [editPin, setEditPin] = useState("");
-  const [showPin, setShowPin] = useState(false);
-  const [editMaxSelectable, setEditMaxSelectable] = useState("");
-  const [editDeadline, setEditDeadline] = useState("");
-  const [editWatermark, setEditWatermark] = useState(true);
-  const [editIsMinor, setEditIsMinor] = useState(false);
-  const [editPreset, setEditPreset] = useState(2);
-  const [editStatus, setEditStatus] = useState<"active" | "archived">("active");
-  const [editIsLocked, setEditIsLocked] = useState(false);
-  const [editDownloadZipUnlocked, setEditDownloadZipUnlocked] = useState(false);
-  const [editStoragePolicy, setEditStoragePolicy] = useState<StoragePolicy>("preview_only");
+
+  function openSharing() {
+    setIsEditing(false);
+    window.requestAnimationFrame(() => {
+      const details = sharingDetails.current;
+      if (!details) return;
+      details.open = true;
+      details.querySelector("summary")?.focus({ preventScroll: true });
+      details.scrollIntoView({ block: "start" });
+    });
+  }
 
   const [copied, setCopied] = useState(false);
+  const [manualClientLink, setManualClientLink] = useState<string | null>(null);
   const [coverSavingId, setCoverSavingId] = useState<string | null>(null);
   const [coverError, setCoverError] = useState<string | null>(null);
 
@@ -186,85 +165,14 @@ export default function AlbumDetailPage() {
     }
   }
 
-  function startEditing() {
-    if (!album) return;
-    setEditName(album.name);
-    setEditPinEnabled(album.pin_enabled);
-    setEditPin("");
-    setShowPin(false);
-    setEditMaxSelectable(
-      album.max_selectable_photos ? String(album.max_selectable_photos) : ""
-    );
-    setEditDeadline(
-      album.selection_deadline
-        ? toDatetimeLocalValue(album.selection_deadline)
-        : ""
-    );
-    setEditWatermark(album.watermark_enabled);
-    setEditIsMinor(album.is_minor_album);
-    setEditPreset(album.compression_preset_id);
-    setEditStatus(album.status);
-    setEditIsLocked(album.is_locked);
-    setEditDownloadZipUnlocked(album.download_zip_unlocked);
-    setEditStoragePolicy(album.storage_policy ?? "preview_only");
-    setSaveError(null);
-    setIsEditing(true);
-  }
-
-  async function handleSave(event: FormEvent) {
-    event.preventDefault();
-    if (!album) return;
-    setSaveError(null);
-
-    if (!editName.trim()) {
-      setSaveError("Tên album không được để trống");
-      return;
-    }
-    if (editPin && !PIN_PATTERN.test(editPin)) {
-      setSaveError("PIN phải là chuỗi số từ 4 đến 12 chữ số");
-      return;
-    }
-
-    setIsSaving(true);
-    try {
-      const body: Record<string, unknown> = {
-        name: editName.trim(),
-        pin_enabled: editPinEnabled,
-        max_selectable_photos: editMaxSelectable
-          ? Number(editMaxSelectable)
-          : null,
-        selection_deadline: editDeadline
-          ? new Date(editDeadline).toISOString()
-          : null,
-        watermark_enabled: editWatermark,
-        is_minor_album: editIsMinor,
-        compression_preset_id: editPreset,
-        status: editStatus,
-        is_locked: editIsLocked,
-        download_zip_unlocked: editDownloadZipUnlocked,
-        storage_policy: editStoragePolicy,
-      };
-      if (editPinEnabled && editPin) {
-        body.pin = editPin;
-      }
-
-      const { data } = await api.patch<{ album: Album }>(
-        `/api/albums/${album.id}`,
-        body
-      );
-      setAlbum(data.album);
-      setIsEditing(false);
-    } catch (err) {
-      setSaveError(getErrorMessage(err, "Không thể lưu thay đổi"));
-    } finally {
-      setIsSaving(false);
-    }
-  }
-
   async function handleZipUpload(file: File | undefined) {
     if (!album || !file) return;
-    setZipUploading(true);
     setZipUploadError(null);
+    if (!file.name.toLowerCase().endsWith(".zip") || file.size > 2 * 1024 ** 3) {
+      setZipUploadError("Chọn file ZIP tối đa 2 GiB.");
+      return;
+    }
+    setZipUploading(true);
     try {
       const formData = new FormData();
       formData.append("file", file, file.name);
@@ -300,9 +208,15 @@ export default function AlbumDetailPage() {
   async function handleCopyLink() {
     if (!album) return;
     const link = `${window.location.origin}/a/${album.id}`;
-    await navigator.clipboard.writeText(link);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await navigator.clipboard.writeText(link);
+      setManualClientLink(null);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+      setManualClientLink(link);
+    }
   }
 
   if (error) {
@@ -362,9 +276,17 @@ export default function AlbumDetailPage() {
             <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
             <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
           </svg>
-          <span>{copied ? "Đã sao chép link!" : "Copy link khách"}</span>
+          <span>{copied ? "Đã sao chép link" : "Sao chép link khách"}</span>
         </button>
       </div>
+
+      {manualClientLink && (
+        <label className="grid gap-1.5 rounded-xl border border-white/10 bg-zinc-900 p-3 text-sm text-zinc-300">
+          Trình duyệt không sao chép tự động. Chọn đường dẫn để sao chép.
+          <input readOnly value={manualClientLink} onFocus={(event) => event.currentTarget.select()}
+            className="min-h-11 min-w-0 rounded-md border border-white/10 bg-zinc-950 px-3 text-white" />
+        </label>
+      )}
 
       {/* Main Album Header */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between border-b border-white/10 pb-6">
@@ -380,7 +302,7 @@ export default function AlbumDetailPage() {
                   : "border border-white/10 bg-zinc-800 text-zinc-400"
               }`}
             >
-              {album.status === "active" && !album.is_locked ? "Đang mở" : "Đã khóa"}
+              {album.status === "archived" ? "Đã lưu trữ" : album.is_locked ? "Đã khóa chọn ảnh" : "Đang mở"}
             </span>
             {album.is_minor_album && (
               <span
@@ -392,7 +314,7 @@ export default function AlbumDetailPage() {
             )}
           </div>
           <p className="mt-1 text-pretty text-sm text-zinc-400">
-            {photos.length} ảnh trong album • Preset: {getPresetLabel(album.compression_preset_id)} • Lưu trữ: {storagePolicyLabel(album.storage_policy)} • Hạn chót: {formatDateTime(album.selection_deadline)}
+            {photos.length} ảnh trong album • Chất lượng: {getPresetLabel(album.compression_preset_id)} • Lưu trữ: {storagePolicyLabel(album.storage_policy)} • Hạn chót: {formatDateTime(album.selection_deadline)}
           </p>
         </div>
 
@@ -418,6 +340,13 @@ export default function AlbumDetailPage() {
             >
               Mở công cụ Cull
             </Link>
+            <button
+              type="button"
+              onClick={() => { setSaveNotice(false); setIsEditing(true); }}
+              className="min-h-11 rounded-xl border border-white/15 bg-zinc-900 px-4 py-2 text-xs font-semibold text-zinc-100 hover:bg-white/10"
+            >
+              Cấu hình album
+            </button>
           </div>
           <details className="rounded-xl border border-white/10 bg-zinc-900/60 px-3">
             <summary className="min-h-11 cursor-pointer content-center text-sm font-medium text-zinc-200">
@@ -451,17 +380,7 @@ export default function AlbumDetailPage() {
                 <span>Khách hàng</span>
               </Link>
 
-              <button
-                type="button"
-                onClick={startEditing}
-                className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 py-2 text-xs font-semibold text-zinc-200 transition hover:bg-white/10 hover:text-white sm:min-h-0"
-              >
-                <svg className="h-4 w-4 text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <circle cx="12" cy="12" r="3" />
-                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                </svg>
-                <span>Cấu hình album</span>
-              </button>
+
 
               {/* Sprint 3 — tải ZIP album (streaming) theo loại file đã lưu. */}
               {photos.length > 0 && (
@@ -515,7 +434,8 @@ export default function AlbumDetailPage() {
 
       <AlbumCameraSync albumId={album.id} photoCount={photos.length} onOffsetsChanged={loadPhotos} />
 
-      <details className="rounded-2xl border border-white/10 bg-zinc-900/50 px-3">
+      {saveNotice && <p role="status" className="text-sm text-emerald-300">Đã lưu cấu hình album.</p>}
+      <details ref={sharingDetails} className="scroll-mt-20 rounded-2xl border border-white/10 bg-zinc-900/50 px-3">
         <summary className="min-h-11 cursor-pointer content-center px-1 text-sm font-semibold text-zinc-100">
           Chia sẻ & quyền của khách
         </summary>
@@ -762,16 +682,21 @@ export default function AlbumDetailPage() {
           <div className="mt-6 border-t border-white/5 pt-4">
             <input
               type="file"
+              aria-label="Chọn ZIP ảnh hoàn thiện"
               accept=".zip,application/zip"
               disabled={zipUploading}
-              onChange={(e) => handleZipUpload(e.target.files?.[0])}
+              onChange={(e) => {
+                const file = e.currentTarget.files?.[0];
+                e.currentTarget.value = "";
+                void handleZipUpload(file);
+              }}
               className="block w-full text-xs text-zinc-400 file:mr-3 file:rounded-xl file:border-0 file:bg-white/10 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-white/20 disabled:opacity-50"
             />
             {zipUploading && (
               <p className="mt-2 text-xs text-indigo-400">Đang tải file ZIP lên Google Drive…</p>
             )}
             {zipUploadError && (
-              <p className="mt-2 text-xs text-rose-400">{zipUploadError}</p>
+              <p role="alert" className="mt-2 text-xs text-rose-400">{zipUploadError}</p>
             )}
           </div>
         </div>
@@ -834,207 +759,18 @@ export default function AlbumDetailPage() {
         </div>
       )}
 
-      {/* Edit Album Configuration Modal */}
       {isEditing && (
-        <div ref={editDialogRef} role="dialog" aria-modal="true" aria-labelledby="edit-album-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md animate-fade-in-up">
-          <div className="flex max-h-[90vh] w-full max-w-[620px] flex-col overflow-hidden rounded-3xl border border-white/10 bg-zinc-950/95 shadow-2xl shadow-black/80 backdrop-blur-2xl animate-scale-in">
-            <div className="flex items-center justify-between border-b border-white/10 px-6 py-5">
-              <div>
-                <h2 id="edit-album-title" className="text-base font-bold text-white">Cấu hình bộ sưu tập</h2>
-                <p className="text-xs text-zinc-400">Thay đổi thông tin và quyền hạn của album</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsEditing(false)}
-                aria-label="Đóng cấu hình"
-                className="flex h-8 w-8 items-center justify-center rounded-xl text-zinc-400 hover:bg-white/10 hover:text-white"
-              >
-                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <line x1="18" y1="6" x2="6" y2="18" />
-                  <line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
-              </button>
-            </div>
-
-            <form onSubmit={handleSave} className="flex flex-col overflow-y-auto">
-              {/* Share link pill */}
-              <div className="m-6 mb-2 flex items-center justify-between rounded-2xl border border-white/10 bg-zinc-900/60 p-4">
-                <div className="min-w-0 pr-4">
-                  <p className="text-xs font-semibold text-white">Link Client Portal</p>
-                  <p className="truncate text-xs font-mono text-zinc-400">
-                    {`${window.location.origin}/a/${album.id}`}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleCopyLink}
-                  className="shrink-0 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-white/15"
-                >
-                  {copied ? "Đã chép!" : "Sao chép"}
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 gap-5 p-6 pt-3 sm:grid-cols-2">
-                {/* Album Name */}
-                <div className="flex flex-col gap-1.5 sm:col-span-2">
-                  <label htmlFor="edit-name" className="text-sm font-medium text-zinc-300">
-                    Tên album
-                  </label>
-                  <input id="edit-name" name="name" autoComplete="off"
-                    type="text"
-                    value={editName}
-                    onChange={(e) => setEditName(e.target.value)}
-                    className={modalInputClass}
-                  />
-                </div>
-
-                {/* PIN Code */}
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between">
-                    <label htmlFor="edit-pin" className="text-sm font-medium text-zinc-300">
-                      Mã PIN
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setShowPin(!showPin)}
-                      className="text-[11px] text-indigo-400 hover:underline"
-                    >
-                      {showPin ? "Ẩn" : "Hiện"}
-                    </button>
-                  </div>
-                  <input id="edit-pin" name="pin" autoComplete="new-password" spellCheck={false}
-                    type={showPin ? "text" : "password"}
-                    value={editPin}
-                    onChange={(e) => setEditPin(e.target.value)}
-                    placeholder="Để trống nếu giữ nguyên PIN cũ"
-                    className={modalInputClass}
-                  />
-                </div>
-
-                {/* Max Selectable Photos */}
-                <div className="flex flex-col gap-1.5">
-                  <label htmlFor="edit-max" className="text-sm font-medium text-zinc-300">
-                    Số ảnh chọn tối đa
-                  </label>
-                  <input id="edit-max" name="max_selectable" inputMode="numeric"
-                    type="number"
-                    min={1}
-                    value={editMaxSelectable}
-                    onChange={(e) => setEditMaxSelectable(e.target.value)}
-                    placeholder="Không giới hạn"
-                    className={modalInputClass}
-                  />
-                </div>
-
-                {/* Deadline */}
-                <div className="flex flex-col gap-1.5">
-                  <label htmlFor="edit-deadline" className="text-sm font-medium text-zinc-300">
-                    Hạn chót chọn ảnh
-                  </label>
-                  <input id="edit-deadline" name="deadline"
-                    type="datetime-local"
-                    value={editDeadline}
-                    onChange={(e) => setEditDeadline(e.target.value)}
-                    className={modalInputClass}
-                  />
-                </div>
-
-                {/* Status */}
-                <div className="flex flex-col gap-1.5">
-                  <label htmlFor="edit-status" className="text-sm font-medium text-zinc-300">
-                    Trạng thái album
-                  </label>
-                  <select id="edit-status" name="status"
-                    value={editStatus}
-                    onChange={(e) => setEditStatus(e.target.value as "active" | "archived")}
-                    className={`${modalInputClass} appearance-none`}
-                  >
-                    <option value="active" className="bg-zinc-900 text-white">Đang hoạt động</option>
-                    <option value="archived" className="bg-zinc-900 text-white">Đã lưu trữ</option>
-                  </select>
-                </div>
-
-                {/* Sprint 3 — chính sách lưu trữ */}
-                <div className="flex flex-col gap-1.5 sm:col-span-2">
-                  <label htmlFor="edit-storage" className="text-sm font-medium text-zinc-300">
-                    Lưu trữ trên Google Drive
-                  </label>
-                  <select id="edit-storage" name="storage_policy"
-                    value={editStoragePolicy}
-                    onChange={(e) => setEditStoragePolicy(e.target.value as StoragePolicy)}
-                    className={`${modalInputClass} appearance-none`}
-                  >
-                    {STORAGE_POLICIES.map((policy) => (
-                      <option key={policy.id} value={policy.id} className="bg-zinc-900 text-white">
-                        {policy.label}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-zinc-500">
-                    {STORAGE_POLICIES.find((p) => p.id === editStoragePolicy)?.description} Chỉ áp dụng cho ảnh tải lên từ giờ.
-                  </p>
-                </div>
-
-                <SwitchField
-                  className="sm:col-span-2"
-                  label="Khoá album (ngừng chọn ảnh)"
-                  description="Khách vẫn xem được ảnh nhưng không thể thả tim hoặc đổi ảnh đã chọn."
-                  checked={editIsLocked}
-                  onChange={setEditIsLocked}
-                />
-                <SwitchField
-                  className="sm:col-span-2"
-                  label="Mở khoá tải trọn bộ ảnh (.ZIP)"
-                  description="Cho phép khách tải gói ảnh đã hoàn thiện về máy."
-                  checked={editDownloadZipUnlocked}
-                  onChange={setEditDownloadZipUnlocked}
-                />
-                <SwitchField
-                  className="sm:col-span-2"
-                  label="Bảo vệ bản quyền bằng watermark"
-                  description="Phủ mờ tên và SĐT của từng khách lên ảnh trong Client Portal."
-                  checked={editWatermark}
-                  onChange={setEditWatermark}
-                />
-                <SwitchField
-                  className="sm:col-span-2"
-                  tone="warning"
-                  label="Album có người dưới 18 tuổi (Tắt tìm kiếm khuôn mặt)"
-                  description={
-                    editIsMinor && !album.is_minor_album
-                      ? "Khi lưu, toàn bộ dữ liệu khuôn mặt đã trích xuất của album sẽ bị xoá vĩnh viễn và tính năng “Tìm ảnh bằng khuôn mặt” bị tắt."
-                      : "Dùng cho kỷ yếu, sự kiện học sinh: không trích xuất dữ liệu khuôn mặt, khách không thể tìm ảnh bằng khuôn mặt."
-                  }
-                  checked={editIsMinor}
-                  onChange={setEditIsMinor}
-                />
-              </div>
-
-              {saveError && (
-                <div role="alert" className="mx-6 mb-4 rounded-xl border border-rose-500/20 bg-rose-950/40 p-3 text-sm text-rose-300">
-                  {saveError}
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-3 border-t border-white/10 bg-zinc-900/60 px-6 py-4">
-                <button
-                  type="button"
-                  onClick={() => setIsEditing(false)}
-                  className="rounded-xl border border-white/10 px-4 py-2 text-xs font-semibold text-zinc-300 hover:bg-white/5 hover:text-white"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSaving}
-                  className="rounded-xl bg-indigo-500 px-5 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-500/25 hover:bg-indigo-400 disabled:opacity-50"
-                >
-                  {isSaving ? "Đang lưu…" : "Lưu thay đổi"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <AlbumSettingsDialog
+          key={album.id}
+          album={album}
+          onClose={() => setIsEditing(false)}
+          onSaved={(updated) => {
+            setAlbum(updated);
+            setIsEditing(false);
+            setSaveNotice(true);
+          }}
+          onOpenSharing={openSharing}
+        />
       )}
     </div>
   );

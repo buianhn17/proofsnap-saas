@@ -10,7 +10,14 @@ import type { CullingFlag } from "./cullingFlag";
 export type ColorLabel = "red" | "yellow" | "green" | "blue" | "purple";
 
 export type CullEdit =
-  | { path: string; field: "decision"; before: CullingFlag; after: CullingFlag }
+  | {
+      path: string;
+      field: "decision";
+      before: CullingFlag;
+      after: CullingFlag;
+      beforeOverride?: boolean;
+      afterOverride?: boolean;
+    }
   | { path: string; field: "rating"; before: number; after: number }
   | { path: string; field: "label"; before: ColorLabel | null; after: ColorLabel | null };
 
@@ -26,7 +33,10 @@ export const HISTORY_LIMIT = 500;
 
 /** Bỏ các thay đổi không đổi gì (before === after). */
 export function effectiveEdits(edits: CullEdit[]): CullEdit[] {
-  return edits.filter((edit) => edit.before !== edit.after);
+  return edits.filter((edit) =>
+    edit.before !== edit.after ||
+    (edit.field === "decision" && edit.beforeOverride !== edit.afterOverride)
+  );
 }
 
 /** Ghi 1 bước mới. Thao tác mới xoá nhánh redo (như mọi trình soạn thảo). */
@@ -42,7 +52,13 @@ function invert(step: CullEdit[]): CullEdit[] {
   return step
     .slice()
     .reverse()
-    .map((edit) => ({ ...edit, before: edit.after, after: edit.before }) as CullEdit);
+    .map((edit) => edit.field === "decision" && edit.afterOverride !== undefined
+      ? {
+          ...edit, before: edit.after, after: edit.before,
+          beforeOverride: edit.afterOverride, afterOverride: edit.beforeOverride,
+        }
+      : ({ ...edit, before: edit.after, after: edit.before }) as CullEdit
+    );
 }
 
 export function undoStep(history: CullHistory): { history: CullHistory; apply: CullEdit[] } | null {

@@ -88,3 +88,40 @@ test("health check confirms database connectivity", async () => {
   assert.equal(response.statusCode, 200);
   assert.equal(response.body.database, "connected");
 });
+
+test("production hides Swagger and excludes credentials from request logs", async (t) => {
+  const previousEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+  t.after(() => {
+    if (previousEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousEnv;
+  });
+  const productionApp = createApp();
+  const health = await request(productionApp).get("/api/health");
+  assert.equal(health.statusCode, 200);
+  assert.deepEqual(health.body, { status: "ok" });
+  const log = [];
+  const originalWrite = process.stdout.write;
+  const logSpy = t.mock.method(process.stdout, "write", function (chunk, ...args) {
+    log.push(String(chunk));
+    return originalWrite.call(this, chunk, ...args);
+  });
+  const testCredential = "qa-test-credential-redaction";
+  let callback;
+  let directLink;
+  let docs;
+  try {
+    callback = await request(productionApp).get("/api/auth/google/callback").query({ code: testCredential });
+    directLink = await request(productionApp).get(`/api/public/edit-tasks/${testCredential}`);
+    docs = await request(productionApp).get("/api-docs/");
+  } finally {
+    logSpy.mock.restore();
+  }
+  assert.equal(callback.status, 302);
+  assert.equal(directLink.status, 404);
+  assert.equal(docs.status, 404);
+  assert.match(log.join(""), /GET \/google\/callback 302/);
+  assert.match(log.join(""), /GET \/:token 404/);
+  assert.ok(!log.join("").includes(testCredential));
+  assert.ok(!directLink.text.includes(testCredential));
+});

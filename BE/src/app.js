@@ -2,9 +2,6 @@ const express = require("express");
 const cors = require("cors");
 const morgan = require("morgan");
 const cookieParser = require("cookie-parser");
-const swaggerUi = require("swagger-ui-express");
-
-const swaggerSpec = require("./config/swagger");
 const healthRoute = require("./routes/health");
 const authRoute = require("./routes/auth");
 const driveRoute = require("./routes/drive");
@@ -17,10 +14,12 @@ const uploadSessionsRoute = require("./routes/uploadSessions");
 const publicInvitesRoute = require("./routes/publicInvites");
 const brandingRoute = require("./routes/branding");
 const editorPortalRoute = require("./routes/editorPortal");
-const { notFoundHandler, errorHandler } = require("./middlewares/errorMiddleware");
+const { notFoundHandler, errorHandler, routePattern } = require("./middlewares/errorMiddleware");
 const { validateUuidParams } = require("./middlewares/validateUuidParams");
 const { securityHeaders } = require("./middlewares/securityHeaders");
 const { rateLimit } = require("./middlewares/rateLimit");
+
+morgan.token("route-pattern", routePattern);
 
 function createApp() {
   const app = express();
@@ -39,11 +38,15 @@ function createApp() {
     })
   );
   app.use(securityHeaders);
-  app.use(morgan("dev"));
+  app.use(morgan(":method :route-pattern :status :response-time ms"));
   app.use(express.json());
   app.use(cookieParser());
 
-  app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+  if (process.env.NODE_ENV !== "production") {
+    const swaggerUi = require("swagger-ui-express");
+    const swaggerSpec = require("./config/swagger");
+    app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+  }
   app.use("/api/health", healthRoute);
   app.use("/api/auth", authRoute);
   app.use("/api/drive", driveRoute);

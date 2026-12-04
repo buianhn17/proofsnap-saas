@@ -12,6 +12,7 @@ const clientGalleryController = require("../controllers/clientGalleryController"
 const clientEditsController = require("../controllers/clientEditsController");
 const privacyController = require("../controllers/privacyController");
 const { rateLimit, concurrencyLimit, clientKey } = require("../middlewares/rateLimit");
+const { limitMultipartBody, MAX_SELFIE_BODY_BYTES } = require("../middlewares/uploadLimits");
 
 // Security sprint — trần riêng cho thao tác nhạy cảm / tốn tài nguyên của khách.
 const pinLimit = rateLimit({ name: "pin-ip", windowSeconds: 60, max: 30 });
@@ -50,7 +51,8 @@ registerUuidParams(router, ["albumId", "photoId", "versionId"]);
 // cho 1 khuôn mặt rõ nét, không cần ảnh chụp studio full-res).
 const uploadSelfie = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024, files: 1 },
+  limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 0, parts: 1 },
+  streamHandler: limitMultipartBody(MAX_SELFIE_BODY_BYTES),
   fileFilter: (req, file, callback) => {
     const extension = file.originalname.toLowerCase();
     if (

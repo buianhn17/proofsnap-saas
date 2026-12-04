@@ -1,5 +1,5 @@
 const { finished } = require("node:stream/promises");
-const archiver = require("archiver");
+const { default: ZipStream } = require("zip-stream");
 const { downloadFileStream } = require("./googleDriveService");
 
 // Bước 4.2 / Sprint 3 — nén ZIP dạng STREAMING: không buffer album vào RAM hay đĩa, file nào
@@ -12,7 +12,7 @@ const { downloadFileStream } = require("./googleDriveService");
 // - Khách huỷ tải giữa chừng (đóng tab) -> dừng ngay, không tải tiếp phần còn lại từ Drive.
 // - 1 file không mở được (đã xoá trên Drive, lỗi tạm thời đã hết lượt thử lại) -> bỏ qua và ghi
 //   vào _LOI_TAI_FILE.txt trong ZIP, thay vì làm hỏng cả file ZIP như trước.
-// - ZIP > 4 GB / > 65535 file: archiver tự chuyển sang ZIP64.
+// - ZIP > 4 GB / > 65535 file: zip-stream tự chuyển sang ZIP64.
 // Header response PHẢI được set bởi caller TRƯỚC khi gọi (không trả lỗi JSON giữa chừng được).
 
 const ERROR_REPORT_NAME = "_LOI_TAI_FILE.txt";
@@ -56,7 +56,7 @@ async function untilStopped(operation, signal) {
  * @returns {Promise<{ written: number, failed: string[], aborted: boolean }>}
  */
 async function streamFilesAsZip(res, photographerId, entries) {
-  const archive = archiver("zip", { store: true });
+  const archive = new ZipStream({ store: true });
   const cancellation = new AbortController();
   const { signal } = cancellation;
   let activeStream;
@@ -65,7 +65,6 @@ async function streamFilesAsZip(res, photographerId, entries) {
   const stop = () => {
     cancellation.abort();
     archive.unpipe(res);
-    archive.abort();
     archive.destroy();
     activeStream?.destroy();
   };
@@ -110,22 +109,19 @@ async function streamFilesAsZip(res, photographerId, entries) {
         break;
       }
       const stream = activeStream;
-      let onEntry;
-      const entryDone = new Promise((resolve) => {
-        onEntry = resolve;
-        archive.once("entry", onEntry);
-      });
       const onStreamError = (error) => {
         failed.push(`${entry.name}: ${error.message}`);
         onArchiveError(error);
       };
       stream.once("error", onStreamError);
       try {
-        archive.append(stream, { name: uniqueEntryName(entry.name, used) });
+        const entryDone = new Promise((resolve, reject) => {
+          archive.entry(stream, { name: uniqueEntryName(entry.name, used) },
+            (error) => error ? reject(error) : resolve());
+        });
         await untilStopped(entryDone, signal);
         if (!signal.aborted) written += 1;
       } finally {
-        archive.off("entry", onEntry);
         stream.off("error", onStreamError);
         activeStream = null;
       }
@@ -133,12 +129,12 @@ async function streamFilesAsZip(res, photographerId, entries) {
 
     if (!signal.aborted) {
       if (failed.length > 0) {
-        archive.append(
-          `Không tải được ${failed.length} file khi đóng gói:\r\n${failed.join("\r\n")}\r\n`,
-          { name: ERROR_REPORT_NAME }
-        );
+        const report = Buffer.from(`Không tải được ${failed.length} file khi đóng gói:\r\n${failed.join("\r\n")}\r\n`);
+        await untilStopped(new Promise((resolve, reject) => {
+          archive.entry(report, { name: ERROR_REPORT_NAME }, (error) => error ? reject(error) : resolve());
+        }), signal);
       }
-      await untilStopped(archive.finalize(), signal);
+      if (!signal.aborted) archive.finalize();
       await responseDone;
     }
   } catch (error) {

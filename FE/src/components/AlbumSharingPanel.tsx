@@ -94,6 +94,7 @@ export default function AlbumSharingPanel({ album, onAlbumChange }: { album: Alb
   const [selectionMode, setSelectionMode] = useState(album.selection_mode ?? "individual");
   const [welcome, setWelcome] = useState(album.welcome_message ?? "");
   const [saving, setSaving] = useState(false);
+  const [updatingDownload, setUpdatingDownload] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   const [groups, setGroups] = useState<SelectionGroup[]>([]);
@@ -166,6 +167,8 @@ export default function AlbumSharingPanel({ album, onAlbumChange }: { album: Alb
   }
 
   async function toggleUnlock() {
+    setUpdatingDownload(true);
+    setMessage(null);
     try {
       const { data } = await api.patch<{ album: Album }>(`/api/albums/${album.id}`, {
         download_zip_unlocked: !album.download_zip_unlocked,
@@ -173,6 +176,8 @@ export default function AlbumSharingPanel({ album, onAlbumChange }: { album: Alb
       onAlbumChange(data.album);
     } catch (err) {
       setMessage({ tone: "error", text: getErrorMessage(err, "Không đổi được trạng thái mở khoá tải") });
+    } finally {
+      setUpdatingDownload(false);
     }
   }
 
@@ -261,8 +266,7 @@ export default function AlbumSharingPanel({ album, onAlbumChange }: { album: Alb
     JSON.stringify(compactOverrides(overrides, TYPE_DEFAULTS[type])) !== JSON.stringify(album.client_permissions ?? {});
 
   return (
-    <section aria-labelledby={`${id}-title`} className="rounded-2xl border border-white/10 bg-zinc-900/50 p-4 backdrop-blur-xl sm:p-5">
-      <h2 id={`${id}-title`} className="text-base font-semibold text-white">Chia sẻ & quyền của khách</h2>
+    <section aria-label="Quyền và link mời" className="rounded-xl border border-white/10 bg-zinc-900/50 p-4 sm:p-5">
       {message && (
         <p
           role={message.tone === "error" ? "alert" : "status"}
@@ -335,9 +339,10 @@ export default function AlbumSharingPanel({ album, onAlbumChange }: { album: Alb
             <button
               type="button"
               onClick={toggleUnlock}
-              className="rounded-lg border border-white/10 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-white/10"
+              disabled={updatingDownload}
+              className="min-h-10 rounded-lg border border-white/10 px-3 text-xs font-medium text-zinc-100 hover:bg-white/10 disabled:opacity-50"
             >
-              {album.download_zip_unlocked ? "Khoá tải" : "Mở khoá tải"}
+              {updatingDownload ? "Đang cập nhật…" : album.download_zip_unlocked ? "Khoá tải" : "Mở khoá tải"}
             </button>
           </div>
           {effective && DOWNLOAD_KEYS.every((key) => !effective[key]) && (

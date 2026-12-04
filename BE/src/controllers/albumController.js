@@ -1,4 +1,5 @@
 const path = require("node:path");
+const { open } = require("node:fs/promises");
 const bcrypt = require("bcryptjs");
 const albumModel = require("../models/albumModel");
 const { ALBUM_TYPES, sanitizePermissionOverrides } = require("../services/clientPermissions");
@@ -323,12 +324,26 @@ async function update(req, res, next) {
   }
 }
 
+async function authorizeZipUpload(req, res, next) {
+  try {
+    const album = await albumModel.findByIdForPhotographer(req.params.albumId, getPhotographerId(req));
+    if (!album) return res.status(404).json({ error: "ALBUM_NOT_FOUND", message: "Không tìm thấy album" });
+    req.zipAlbum = album;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
 // Bước 4.2 — PTG upload 1 file .zip ảnh đã hậu kỳ (retouch xong ở Lightroom/Photoshop theo
 // đúng chuỗi tên file từ Bước 4.1), lưu lên Drive và gắn vào album làm nguồn ZIP ưu tiên khi
 // khách tải (xem clientController.downloadZip). Album CHƯA làm bước hậu kỳ riêng thì bỏ qua
 // endpoint này — khách vẫn tải được ZIP tự nén từ ảnh gốc đã chọn khi PTG mở khóa tải.
 async function uploadZip(req, res, next) {
   let driveFile;
+  const cancellation = new AbortController();
+  const abortUpload = () => cancellation.abort();
+  res.once("close", abortUpload);
   try {
     if (!req.file) {
       const error = new Error("Cần gửi một file .zip trong field 'file'");
@@ -337,10 +352,14 @@ async function uploadZip(req, res, next) {
       throw error;
     }
     const isZip = path.extname(req.file.originalname).toLowerCase() === ".zip";
-    const hasZipSignature = req.file.buffer.length >= 4
-      && req.file.buffer[0] === 0x50
-      && req.file.buffer[1] === 0x4b
-      && (req.file.buffer[2] === 0x03 || req.file.buffer[2] === 0x05 || req.file.buffer[2] === 0x07);
+    const signature = Buffer.alloc(4);
+    const handle = await open(req.file.path, "r");
+    try {
+      await handle.read(signature, 0, signature.length, 0);
+    } finally {
+      await handle.close();
+    }
+    const hasZipSignature = ["504b0304", "504b0506", "504b0708"].includes(signature.toString("hex"));
     if (!isZip || !hasZipSignature) {
       const error = new Error("Chỉ chấp nhận file .zip hợp lệ");
       error.statusCode = 400;
@@ -349,12 +368,8 @@ async function uploadZip(req, res, next) {
     }
 
     const photographerId = getPhotographerId(req);
-    const album = await albumModel.findByIdForPhotographer(req.params.albumId, photographerId);
-    if (!album) {
-      return res.status(404).json({ error: "ALBUM_NOT_FOUND", message: "Không tìm thấy album" });
-    }
-
-    driveFile = await uploadZipFile(photographerId, album.drive_folder_id, req.file);
+    const album = req.zipAlbum;
+    driveFile = await uploadZipFile(photographerId, album.drive_folder_id, req.file, { signal: cancellation.signal });
     const updated = await albumModel.updateAlbum(album.id, photographerId, {
       zip_drive_file_id: driveFile.id,
     });
@@ -379,6 +394,8 @@ async function uploadZip(req, res, next) {
       }
     }
     next(error);
+  } finally {
+    res.off("close", abortUpload);
   }
 }
 
@@ -394,4 +411,4 @@ async function archive(req, res, next) {
   }
 }
 
-module.exports = { list, getOne, create, update, archive, uploadZip };
+module.exports = { list, getOne, create, update, archive, authorizeZipUpload, uploadZip };

@@ -7,7 +7,7 @@ require("dotenv").config();
 
 const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
-const { readFile } = require("node:fs/promises");
+const { readFile, stat } = require("node:fs/promises");
 const path = require("node:path");
 const { Readable } = require("node:stream");
 const { test, before, after } = require("node:test");
@@ -35,6 +35,12 @@ function storeNamedFile(file, prefix) {
 }
 
 driveService.uploadJpeg = async (photographerId, folderId, file) => storeNamedFile(file, "preview");
+let uploadedZipPath;
+driveService.uploadZipFile = async (photographerId, folderId, file) => {
+  assert.equal(file.buffer, undefined);
+  uploadedZipPath = file.path;
+  return storeNamedFile({ ...file, buffer: await readFile(file.path) }, "edited-zip");
+};
 driveService.uploadThumbnailJpeg = async (photographerId, folderId, file) => storeNamedFile(file, "thumb");
 driveService.renameFile = async (photographerId, id, name) => fake.names.set(id, name);
 driveService.deleteFile = async (photographerId, fileId) => {
@@ -155,6 +161,14 @@ test("classifyDriveError maps Google errors to stable codes", () => {
     });
   assert.equal(classifyDriveError(gaxios(403, "storageQuotaExceeded")).code, "DRIVE_QUOTA_EXCEEDED");
   assert.equal(classifyDriveError(gaxios(403, "storageQuotaExceeded")).statusCode, 507);
+  const wrappedQuota = new Error("wrapped Drive failure", {
+    cause: gaxios(403, null, { response: {
+      status: 403,
+      data: { error: { details: [{ reason: "STORAGE_QUOTA_EXCEEDED" }] } },
+    } }),
+  });
+  assert.equal(classifyDriveError(wrappedQuota).code, "DRIVE_QUOTA_EXCEEDED");
+  assert.equal(classifyDriveError(wrappedQuota).retryable, false);
   assert.equal(classifyDriveError(gaxios(403, "userRateLimitExceeded")).code, "DRIVE_RATE_LIMITED");
   assert.equal(classifyDriveError(gaxios(429)).retryable, true);
   assert.equal(classifyDriveError(gaxios(401)).code, "DRIVE_AUTH_REVOKED");
@@ -517,4 +531,32 @@ test("finalization rolls back photo-link errors and respects terminal session st
   const linked = await pool.query("SELECT raw_drive_file_id FROM photos WHERE id = $1", [photo.id]);
   assert.equal(linked.rows[0].raw_drive_file_id, winners[0].drive_file_id);
   assert.equal(await create(), undefined);
+});
+
+test("edited ZIP is staged privately, stored on Drive, and removed from disk after upload", async () => {
+  const albumId = await createAlbum();
+  const zip = new AdmZip();
+  zip.addFile("qa.jpg", await jpeg(32, 24));
+  const archive = zip.toBuffer();
+  const url = `/api/albums/${albumId}/zip-upload`;
+  const missingAlbum = await request(app).post(`/api/albums/${randomUUID()}/zip-upload`)
+    .set("Cookie", ctx.ptg.cookie).attach("wrong-field", archive, "edited.zip");
+  assert.equal(missingAlbum.status, 404);
+  assert.equal(missingAlbum.body.error, "ALBUM_NOT_FOUND");
+  const invalid = await request(app).post(url).set("Cookie", ctx.ptg.cookie)
+    .attach("file", Buffer.from("not a ZIP"), "invalid.zip");
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.error, "INVALID_ZIP_FILE");
+  assert.equal(uploadedZipPath, undefined);
+
+  const upload = await request(app).post(url).set("Cookie", ctx.ptg.cookie)
+    .attach("file", archive, "edited.zip");
+  assert.equal(upload.status, 201, JSON.stringify(upload.body));
+  assert.deepEqual(fake.files.get(upload.body.album.zip_drive_file_id), archive);
+  assert.ok(uploadedZipPath);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (!(await stat(uploadedZipPath).catch(() => null))) break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await assert.rejects(stat(uploadedZipPath), { code: "ENOENT" });
 });

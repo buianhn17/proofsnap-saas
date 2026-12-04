@@ -95,7 +95,7 @@ function formatRelativeTime(iso: string): string {
 }
 
 export default function AlbumGalleryPage() {
-  const { album, access, error: albumError } = useClientAlbum();
+  const { album, access, error: albumError, refetch } = useClientAlbum();
   const { permissions } = access;
   const canSelect = permissions.can_select;
   const {
@@ -461,6 +461,12 @@ export default function AlbumGalleryPage() {
               { value: "compact", label: "Nhỏ" },
             ]}
           />
+          {completedAt && (
+            <button type="button" onClick={() => void refetch()}
+              className="min-h-10 rounded-lg border border-white/15 px-3 text-sm text-zinc-100 hover:bg-white/10">
+              Kiểm tra quyền tải ảnh
+            </button>
+          )}
           {permissions.downloads.final &&
             (isMobile ? (
               <button

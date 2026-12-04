@@ -14,10 +14,11 @@ const NETWORK_CODES = new Set(["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "EAI_A
 function driveReasons(err) {
   const reasons = [];
   const push = (value) => value && reasons.push(String(value));
-  for (const item of err?.errors ?? []) push(item?.reason);
+  if (Array.isArray(err?.errors)) for (const item of err.errors) push(item?.reason);
   const data = err?.response?.data;
   if (data && typeof data === "object") {
-    for (const item of data.error?.errors ?? []) push(item?.reason);
+    if (Array.isArray(data.error?.errors)) for (const item of data.error.errors) push(item?.reason);
+    if (Array.isArray(data.error?.details)) for (const item of data.error.details) push(item?.reason);
     push(typeof data.error === "string" ? data.error : data.error?.status);
   }
   push(err?.driveReason);
@@ -45,7 +46,12 @@ function looksLikeDriveError(err) {
   if (err.isDriveError) return true;
   if (err.name === "GaxiosError") return true;
   const url = err.config?.url ?? err.response?.config?.url ?? "";
-  return typeof url === "string" && url.includes("googleapis.com");
+  try {
+    const host = new URL(url).hostname;
+    return host === "googleapis.com" || host.endsWith(".googleapis.com");
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -53,13 +59,13 @@ function looksLikeDriveError(err) {
  * @returns {{ statusCode: number, code: string, message: string, retryable: boolean, retryAfterSeconds: number | null } | null}
  */
 function classifyDriveError(err) {
-  const reasons = driveReasons(err);
+  const reasons = [...driveReasons(err), ...driveReasons(err?.cause)];
   const message = String(err?.message ?? "");
-  const status = driveStatus(err);
+  const status = driveStatus(err) ?? driveStatus(err?.cause);
   const isInvalidGrant = reasons.includes("invalid_grant") || message.includes("invalid_grant");
   const isNetwork = NETWORK_CODES.has(err?.code) || NETWORK_CODES.has(err?.cause?.code);
 
-  if (!looksLikeDriveError(err) && !isInvalidGrant && !(isNetwork && err?.isDriveError)) return null;
+  if (!looksLikeDriveError(err) && !looksLikeDriveError(err?.cause) && !isInvalidGrant) return null;
 
   if (isInvalidGrant || status === 401) {
     // 424 chứ không phải 401: lỗi nằm ở quyền Drive của PTG, không phải phiên của người gọi —
@@ -72,7 +78,7 @@ function classifyDriveError(err) {
       retryAfterSeconds: null,
     };
   }
-  if (reasons.includes("storageQuotaExceeded") || (reasons.includes("quotaExceeded") && status === 403)) {
+  if (reasons.some((reason) => reason === "storageQuotaExceeded" || reason === "STORAGE_QUOTA_EXCEEDED") || (reasons.includes("quotaExceeded") && status === 403)) {
     return {
       statusCode: 507,
       code: "DRIVE_QUOTA_EXCEEDED",

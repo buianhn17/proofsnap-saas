@@ -1,5 +1,6 @@
 const { google } = require("googleapis");
 const { Readable } = require("node:stream");
+const { createReadStream } = require("node:fs");
 const { decrypt } = require("../utils/crypto");
 const { findById, updateDriveRootFolder } = require("../models/photographerModel");
 const { classifyDriveError, driveHttpError, withDriveRetry } = require("../utils/driveErrors");
@@ -353,21 +354,26 @@ async function deleteFile(photographerId, fileId) {
 // Bước 4.2 — PTG upload lại 1 file .zip đã hậu kỳ (retouch xong, tự đóng gói ở Lightroom),
 // lưu vào đúng folder Drive của album. Khác uploadJpeg() ở mimeType/tên file tùy ý thay vì
 // luôn ép .jpg.
-async function uploadZipFile(photographerId, folderId, file) {
+async function uploadZipFile(photographerId, folderId, file, { signal } = {}) {
   const { drive } = await getDriveForPhotographer(photographerId);
-  const response = await drive.files.create({
-    requestBody: {
-      name: file.originalname,
-      parents: [folderId],
-      mimeType: "application/zip",
-    },
-    media: {
-      mimeType: "application/zip",
-      body: Readable.from(file.buffer),
-    },
-    fields: "id, name, mimeType, size, parents, webViewLink",
-  });
-  return response.data;
+  const body = createReadStream(file.path);
+  const fileError = new AbortController();
+  body.once("error", (error) => fileError.abort(error));
+  const requestSignal = signal ? AbortSignal.any([signal, fileError.signal]) : fileError.signal;
+  try {
+    const response = await drive.files.create({
+      requestBody: {
+        name: file.originalname,
+        parents: [folderId],
+        mimeType: "application/zip",
+      },
+      media: { mimeType: "application/zip", body },
+      fields: "id, name, mimeType, size, parents, webViewLink",
+    }, { signal: requestSignal, retry: false });
+    return response.data;
+  } finally {
+    body.destroy();
+  }
 }
 
 async function downloadFileStream(photographerId, fileId, { signal } = {}) {

@@ -158,6 +158,12 @@ test("editor portal: task from client selections, upload, submit, locked when do
   const outside = await request(app).get(`/api/public/edit-tasks/${token}/photos/${p3}/source`);
   assert.equal(outside.statusCode, 404, "ảnh ngoài công việc không tải được");
 
+  const outsideUpload = await request(app)
+    .post(`/api/public/edit-tasks/${token}/photos/${p3}/versions`)
+    .attach("unexpected", Buffer.from("qa"), "test.jpg");
+  assert.equal(outsideUpload.status, 404);
+  assert.equal(outsideUpload.body.error, "PHOTO_NOT_IN_TASK");
+
   const up = await request(app)
     .post(`/api/public/edit-tasks/${token}/photos/${p1}/versions`)
     .attach("file", await jpeg(1200, 800), { filename: "IMG_0101_final.jpg", contentType: "image/jpeg" });

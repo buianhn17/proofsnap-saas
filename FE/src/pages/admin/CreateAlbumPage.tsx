@@ -36,7 +36,8 @@ export default function CreateAlbumPage() {
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   // Tạo xong thì điều hướng sang album mới — không được bị chặn bởi cảnh báo chưa lưu.
-  const [created, setCreated] = useState(false);
+  const [createdAlbumId, setCreatedAlbumId] = useState<string | null>(null);
+  const [hasEdited, setHasEdited] = useState(false);
   const [appliedDefaults, setAppliedDefaults] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   useFocusTrap(dialogRef);
@@ -78,8 +79,12 @@ export default function CreateAlbumPage() {
     };
   }, []);
 
+  useEffect(() => {
+    if (createdAlbumId) navigate(`/admin/albums/${createdAlbumId}`, { replace: true });
+  }, [createdAlbumId, navigate]);
+
   function handleClose() {
-    navigate("/admin/albums");
+    if (!isSubmitting && !createdAlbumId) navigate("/admin/albums");
   }
   useEscapeKey(handleClose, !isSubmitting);
 
@@ -114,9 +119,7 @@ export default function CreateAlbumPage() {
         is_minor_album: isMinorAlbum,
         storage_policy: storagePolicy,
       });
-      setCreated(true);
-      // Chờ 1 lượt render để UnsavedChangesGuard nhận when=false trước khi điều hướng.
-      setTimeout(() => navigate(`/admin/albums/${data.album.id}`, { replace: true }), 0);
+      setCreatedAlbumId(data.album.id);
     } catch (err) {
       setError(getErrorMessage(err, "Không thể tạo album"));
     } finally {
@@ -126,12 +129,12 @@ export default function CreateAlbumPage() {
 
   return (
     <>
-    <UnsavedChangesGuard
-      when={!created && (name.trim() !== "" || pin !== "")}
+    {!createdAlbumId && <UnsavedChangesGuard
+      when={hasEdited || name.trim() !== "" || pin !== ""}
       title="Bỏ album đang tạo?"
-      message="Tên album và mã PIN bạn vừa nhập sẽ không được lưu."
+      message="Những thay đổi bạn vừa nhập sẽ không được lưu."
       leaveLabel="Bỏ album"
-    />
+    />}
     <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="create-album-title" className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 p-0 sm:items-center sm:p-4 backdrop-blur-md animate-fade-in-up">
       <div className="flex max-h-[min(92dvh,860px)] w-full max-w-[620px] flex-col overflow-hidden rounded-t-3xl sm:rounded-3xl border border-white/10 bg-zinc-950/95 shadow-2xl shadow-black/80 backdrop-blur-2xl animate-scale-in">
         {/* Modal Header */}
@@ -165,14 +168,14 @@ export default function CreateAlbumPage() {
         </div>
 
         {/* Modal Form */}
-        <form onSubmit={handleSubmit} className="flex flex-col overflow-y-auto">
+        <form onChangeCapture={() => setHasEdited(true)} onSubmit={handleSubmit} className="flex flex-col overflow-y-auto">
           <div className="grid grid-cols-1 gap-5 p-6 sm:grid-cols-2">
             {/* Album Name */}
             <div className="flex flex-col gap-1.5 sm:col-span-2">
               <label htmlFor="album-name" className="text-sm font-medium text-zinc-300">
                 Tên album <span className="text-rose-400">*</span>
               </label>
-              <input id="album-name" name="name" autoComplete="off"
+              <input id="album-name" name="name" maxLength={160} autoComplete="off"
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -331,7 +334,7 @@ export default function CreateAlbumPage() {
             </button>
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || !!createdAlbumId}
               className="inline-flex h-11 items-center gap-2 rounded-xl bg-indigo-500 px-5 text-sm font-semibold text-white shadow-lg shadow-indigo-500/25 transition-colors hover:bg-indigo-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300 active:translate-y-px disabled:opacity-50 sm:h-10"
             >
               {isSubmitting ? (

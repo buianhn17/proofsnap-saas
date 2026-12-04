@@ -1,6 +1,7 @@
 const express = require("express");
 const { registerUuidParams } = require("../middlewares/validateUuidParams");
-const multer = require("multer");
+const { albumZipUpload } = require("../middlewares/albumZipUpload");
+const { archiveUpload } = require("../middlewares/uploadLimits");
 const albumController = require("../controllers/albumController");
 const selectionController = require("../controllers/selectionController");
 const annotationController = require("../controllers/annotationController");
@@ -15,19 +16,6 @@ const { requireAuth } = require("../middlewares/authMiddleware");
 const router = express.Router();
 // L4 — ID sai định dạng trả 404 JSON thay vì lỗi 22P02 (500) từ PostgreSQL.
 registerUuidParams(router, ["albumId", "annotationId", "inviteId", "groupId", "versionId", "taskId", "deliveryId"]);
-
-// Bước 4.2 — upload file .zip ảnh đã hậu kỳ (tùy chọn, xem albumController.uploadZip).
-const uploadZipMiddleware = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 2 * 1024 * 1024 * 1024 },
-  fileFilter: (req, file, callback) => {
-    const extension = file.originalname.toLowerCase();
-    if (!extension.endsWith(".zip")) {
-      return callback(new multer.MulterError("LIMIT_UNEXPECTED_FILE", "file"));
-    }
-    callback(null, true);
-  },
-});
 
 /**
  * @swagger
@@ -345,8 +333,8 @@ router
 router.post(
   "/:albumId/zip-upload",
   requireAuth,
-  uploadZipMiddleware.single("file"),
-  albumController.uploadZip
+  albumController.authorizeZipUpload,
+  archiveUpload(albumZipUpload, albumController.uploadZip)
 );
 
 /**

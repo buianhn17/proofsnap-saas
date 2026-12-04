@@ -8,7 +8,7 @@
 // LƯU Ý BẢN QUYỀN: model pretrained của InsightFace chỉ được cấp phép cho mục đích nghiên
 // cứu phi thương mại (https://github.com/deepinsight/insightface#license).
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -32,7 +32,9 @@ for (const model of MODELS) {
   if (hash !== model.sha256) {
     throw new Error(`${model.name} sai checksum (nhận ${hash}, cần ${model.sha256})`);
   }
-  await writeFile(path.join(MODEL_DIR, model.name), data);
+  const modelPath = path.join(MODEL_DIR, model.name);
+  await writeFile(modelPath, data);
+  await chmod(modelPath, 0o644);
   console.log(`Đã lưu ${model.name}`);
 }
 console.log(`Xong. Model đã lưu tại ${MODEL_DIR}`);

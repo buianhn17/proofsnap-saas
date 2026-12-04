@@ -2,6 +2,7 @@ const express = require("express");
 const { registerUuidParams } = require("../middlewares/validateUuidParams");
 const { requireAuth } = require("../middlewares/authMiddleware");
 const controller = require("../controllers/uploadSessionController");
+const { bufferedUpload } = require("../middlewares/uploadLimits");
 const { rateLimit, photographerKey } = require("../middlewares/rateLimit");
 
 const chunkLimit = rateLimit({ name: "upload-chunk", windowSeconds: 600, max: 6000, key: photographerKey });
@@ -63,7 +64,7 @@ const rawChunk = express.raw({ type: "application/octet-stream", limit: controll
 router
   .route("/:sessionId")
   .get(requireAuth, controller.getSession)
-  .put(requireAuth, chunkLimit, rawChunk, controller.putChunk)
+  .put(requireAuth, chunkLimit, bufferedUpload(rawChunk, controller.putChunk))
   .delete(requireAuth, controller.abortSession);
 
 module.exports = router;

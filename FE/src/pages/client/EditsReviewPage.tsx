@@ -55,6 +55,14 @@ export default function EditsReviewPage() {
     return () => controller.abort();
   }, [albumId, refresh]);
 
+  useEffect(() => {
+    const refreshVisible = () => {
+      if (document.visibilityState === "visible") setRefresh((value) => value + 1);
+    };
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => document.removeEventListener("visibilitychange", refreshVisible);
+  }, []);
+
   if (albumError || (error && !edits)) return <p role="alert" className="rounded-xl bg-rose-950/50 p-4 text-sm text-rose-200">{albumError || error}</p>;
   if (!album || !edits) return <p role="status" className="text-sm text-zinc-400">Đang tải…</p>;
 
@@ -65,7 +73,11 @@ export default function EditsReviewPage() {
 
   return (
     <div>
-      <h1 className="text-[28px] font-bold leading-tight tracking-tight text-white sm:text-3xl">Bản chỉnh sửa</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-[28px] font-bold leading-tight tracking-tight text-white sm:text-3xl">Bản chỉnh sửa</h1>
+        <button type="button" className="min-h-11 rounded-lg border border-white/15 px-3 text-sm text-zinc-100 hover:bg-white/10"
+          onClick={() => setRefresh((value) => value + 1)}>Làm mới bản chỉnh sửa</button>
+      </div>
       <p className="mt-1 text-sm text-zinc-400">
         {edits.length} ảnh đã được hậu kỳ{pending > 0 ? ` · ${pending} ảnh chờ bạn duyệt` : ""}. Kéo thanh giữa ảnh để so trước / sau.
       </p>

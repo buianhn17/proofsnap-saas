@@ -244,3 +244,51 @@ test("legacy upload without image-engine fields still works", async () => {
   assert.equal(new Date(res.body.photo.exif_captured_at).toISOString(), "2026-01-01T00:00:00.000Z");
   assert.equal(res.body.photo.camera_key, "||");
 });
+
+test("culling handoff reuses IDs across concurrent retries and preserves input order", async () => {
+  const albumId = await createAlbum(ctx.ptg.id);
+  const otherAlbumId = await createAlbum(ctx.ptg.id);
+  const post = (endpoint, body, id = albumId) =>
+    request(app).post(`/api/albums/${id}/${endpoint}`).set("Cookie", ctx.ptg.cookie).send(body);
+  const key = (index) => `${sha256("handoff")}:${index}`;
+  const scenes = [{ sort_order: 1, cull_key: key(1) }, { sort_order: 0, cull_key: key(0) }];
+  const [first, retry] = await Promise.all([post("scenes", { scenes }), post("scenes", { scenes })]);
+  assert.equal(first.status, 201);
+  assert.equal(retry.status, 201);
+  assert.deepEqual(first.body.scenes.map((scene) => scene.sort_order), [1, 0]);
+  assert.deepEqual(retry.body.scenes, first.body.scenes);
+
+  const sceneId = first.body.scenes[0].id;
+  const clusters = [{ scene_id: sceneId, cull_key: key(1) }, { cull_key: key(0) }];
+  const [grouped, repeated] = await Promise.all([
+    post("burst-clusters", { clusters }),
+    post("burst-clusters", { clusters }),
+  ]);
+  assert.equal(grouped.status, 201);
+  assert.equal(repeated.status, 201);
+  assert.deepEqual(grouped.body.clusters.map((cluster) => cluster.scene_id), [sceneId, null]);
+  assert.deepEqual(repeated.body.clusters, grouped.body.clusters);
+
+  const other = await post("scenes", { scenes }, otherAlbumId);
+  assert.equal(other.status, 201);
+  assert.notEqual(other.body.scenes[0].id, sceneId);
+  const foreign = await post("burst-clusters", { clusters }, otherAlbumId);
+  assert.equal(foreign.status, 400);
+  const otherCluster = await post("burst-clusters", { clusters: [{ cull_key: key(0) }] }, otherAlbumId);
+  assert.equal(otherCluster.status, 201);
+  assert.notEqual(otherCluster.body.clusters[0].id, grouped.body.clusters[1].id);
+});
+
+test("culling handoff rejects malformed entries and keeps older callers working", async () => {
+  const albumId = await createAlbum(ctx.ptg.id);
+  for (const [endpoint, field, limit] of [["scenes", "scenes", 200], ["burst-clusters", "clusters", 500]]) {
+    const post = (entries) => request(app).post(`/api/albums/${albumId}/${endpoint}`)
+      .set("Cookie", ctx.ptg.cookie).send({ [field]: entries });
+    assert.equal((await post([null])).status, 400);
+    assert.equal((await post([{ cull_key: "invalid" }])).status, 400);
+    assert.equal((await post(Array.from({ length: limit + 1 }, () => ({})))).status, 400);
+    const legacy = await post([{}, {}]);
+    assert.equal(legacy.status, 201);
+    assert.notEqual(legacy.body[field][0].id, legacy.body[field][1].id);
+  }
+});

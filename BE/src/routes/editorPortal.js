@@ -10,7 +10,12 @@ const editorUploadLimit = rateLimit({ name: "editor-upload", windowSeconds: 600,
 
 const router = express.Router();
 registerUuidParams(router, ["photoId", "versionId"]);
-const uploadVersionFile = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_VERSION_BYTES, files: 1 } });
+const { bufferedUpload, limitMultipartBody, MAX_VERSION_BODY_BYTES } = require("../middlewares/uploadLimits");
+const uploadVersionFile = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_VERSION_BYTES, files: 1, fields: 4, parts: 5, fieldSize: 8 * 1024, fieldArrayIndexLimit: 0 },
+  streamHandler: limitMultipartBody(MAX_VERSION_BODY_BYTES),
+});
 
 /**
  * @swagger
@@ -98,7 +103,8 @@ router.use(editorLimit, (_req, res, next) => {
 router.get("/:token", controller.getTask);
 router.get("/:token/sources.zip", controller.downloadSourcesZip);
 router.get("/:token/photos/:photoId/source", controller.downloadSource);
-router.post("/:token/photos/:photoId/versions", editorUploadLimit, uploadVersionFile.single("file"), controller.uploadVersion);
+router.post("/:token/photos/:photoId/versions", editorUploadLimit, controller.authorizeVersionUpload,
+  bufferedUpload(uploadVersionFile.single("file"), controller.uploadVersion));
 router.get("/:token/photos/:photoId/versions/:versionId/view", controller.viewVersion);
 router.post("/:token/submit", controller.submitTask);
 

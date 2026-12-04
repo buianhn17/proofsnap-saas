@@ -1,22 +1,29 @@
 const pool = require("../config/db");
 
-// Bước 2.3 (nền) — tạo hàng loạt scene cho 1 album, dùng khi Admin đưa ảnh đã qua AI
-// Culling (gom buổi chụp ở FE, xem AlbumCullPage.tsx) sang bước upload thật. Insert tuần tự
-// trong 1 vòng lặp (không phải bulk INSERT nhiều dòng) để giữ đúng thứ tự trả về khớp với
-// mảng input — FE cần map lại id tạm (ephemeral, tính lúc phân tích) sang UUID thật theo
-// đúng vị trí index.
+const { randomUUID } = require("node:crypto");
+
 async function createScenes(albumId, scenes) {
-  const created = [];
-  for (const scene of scenes) {
-    const result = await pool.query(
-      `INSERT INTO scenes (album_id, label, started_at, ended_at, sort_order)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, album_id, label, started_at, ended_at, sort_order`,
-      [albumId, scene.label ?? null, scene.startedAt ?? null, scene.endedAt ?? null, scene.sortOrder ?? 0]
-    );
-    created.push(result.rows[0]);
-  }
-  return created;
+  const entries = scenes.map((scene) => ({ ...scene, id: randomUUID() }));
+  const { rows } = await pool.query(
+    `INSERT INTO scenes (id, album_id, label, started_at, ended_at, sort_order, cull_key)
+     SELECT id, $1, label, started_at, ended_at, sort_order, cull_key
+     FROM jsonb_to_recordset($2::jsonb) AS x(
+       id uuid, label text, started_at timestamptz, ended_at timestamptz, sort_order integer, cull_key text
+     )
+     ORDER BY cull_key NULLS LAST
+     ON CONFLICT (album_id, cull_key) DO UPDATE SET cull_key = EXCLUDED.cull_key
+     RETURNING id, album_id, label, started_at, ended_at, sort_order, cull_key`,
+    [albumId, JSON.stringify(entries.map((entry) => ({
+      id: entry.id,
+      label: entry.label ?? null,
+      started_at: entry.startedAt ?? null,
+      ended_at: entry.endedAt ?? null,
+      sort_order: entry.sortOrder ?? 0,
+      cull_key: entry.cullKey ?? null,
+    })))]
+  );
+  const byKey = new Map(rows.map(({ cull_key, ...scene }) => [cull_key ?? scene.id, scene]));
+  return entries.map((entry) => byKey.get(entry.cullKey ?? entry.id));
 }
 
 async function findByIdAndAlbum(sceneId, albumId) {

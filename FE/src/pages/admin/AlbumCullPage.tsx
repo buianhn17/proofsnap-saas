@@ -40,6 +40,7 @@ import type {
   CullingTestItem,
   CullingTestProgress,
 } from "../../lib/culling/cullingPipeline";
+import { saveCullGrouping } from "../../lib/culling/cullHandoff";
 import { runCullingTestInWorker } from "../../lib/culling/cullingWorkerClient";
 import { classifyCullingFlag, type CullingFlag } from "../../lib/culling/cullingFlag";
 import { groupScenesAndBursts } from "../../lib/culling/sceneGrouping";
@@ -71,6 +72,8 @@ import {
   deleteCullSession,
   listCullSessions,
   loadCullSession,
+  loadCullAnalysis,
+  saveCullAnalysis,
   saveCullSession,
   savedStateFor,
   sessionKey,
@@ -86,7 +89,7 @@ import {
   type CullExportRow,
 } from "../../lib/culling/cullExport";
 import { downloadCsv, downloadTextFile } from "../../lib/culling/csvExport";
-import { cropFaceFromFile } from "../../lib/culling/faceCrop";
+import { cropFacesFromFile } from "../../lib/culling/faceCrop";
 import {
   copyKeptPairsToNewFolder,
   countPairFiles,
@@ -272,6 +275,10 @@ export default function AlbumCullPage() {
 
   const [isRunning, setIsRunning] = useState(false);
   const [progress, setProgress] = useState<CullingTestProgress | null>(null);
+  const [preparingUpload, setPreparingUpload] = useState(false);
+  const [handoffError, setHandoffError] = useState<string | null>(null);
+  const handoffInFlightRef = useRef(false);
+  const mountedRef = useRef(false);
   const [runError, setRunError] = useState<string | null>(null);
   const abortRef = useRef<(() => void) | null>(null);
 
@@ -292,7 +299,7 @@ export default function AlbumCullPage() {
   // KHÔNG gán lại ref.current, nên cleanup đọc đúng danh sách cuối cùng.
   const thumbnailUrlsRef = useRef<string[]>([]);
 
-  const [reviewIndex, setReviewIndex] = useState<number | null>(null);
+  const [reviewPath, setReviewPath] = useState<string | null>(null);
   const [autoSkipFlagged, setAutoSkipFlagged] = useState(true);
 
   const [viewMode, setViewMode] = useState<ViewMode>("scenes");
@@ -341,11 +348,15 @@ export default function AlbumCullPage() {
   const [restoreMatched, setRestoreMatched] = useState(true);
   // Phiên đang áp vào lượt phân tích hiện tại (null = bắt đầu mới).
   const activeRestoreRef = useRef<SavedCullSession | null>(null);
-  // Ảnh lấy lại màu PTG đã tự đổi từ phiên đã lưu — bước chấm lại theo chùm không được ghi đè,
-  // kể cả khi màu đó tình cờ trùng gợi ý chấm độc lập ban đầu.
-  const restoredOverrideRef = useRef(new Set<string>());
+  // Quyết định PTG đã xác nhận được giữ khi AI chấm lại theo chùm.
+  const manualDecisionPathsRef = useRef(new Set<string>());
   const [sessionSavedAt, setSessionSavedAt] = useState<number | null>(null);
   const lastViewedPathRef = useRef<string | null>(null);
+  const [sessionSaveError, setSessionSaveError] = useState(false);
+  const [analysisSaveError, setAnalysisSaveError] = useState(false);
+  const pendingSessionSaveRef = useRef<(() => void) | null>(null);
+  const sessionSaveTimerRef = useRef<number | null>(null);
+  const sessionWriteRef = useRef<Promise<void>>(Promise.resolve());
   // Ảnh đang xem dở của phiên vừa khôi phục — gợi ý mở lại sau khi phân tích xong.
   const [resumePath, setResumePath] = useState<string | null>(null);
 
@@ -358,9 +369,7 @@ export default function AlbumCullPage() {
     if (!albumId) return;
     listCullSessions(albumId)
       .then(setSavedSessions)
-      .catch(() => {
-        // IndexedDB bị chặn (chế độ ẩn danh nghiêm ngặt) — chỉ mất tính năng khôi phục.
-      });
+      .catch(() => setSessionSaveError(true));
   }, [albumId]);
 
   useEffect(() => {
@@ -375,17 +384,24 @@ export default function AlbumCullPage() {
 
   useEffect(() => {
     const createdUrls = thumbnailUrlsRef.current;
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      abortRef.current?.();
       createdUrls.forEach((url) => URL.revokeObjectURL(url));
     };
   }, []);
 
   function resetForNewFolder() {
+    flushSessionSave();
+    sessionStartedRef.current = false;
     setScanError(null);
     setScanResult(null);
     setQuarantineCount(0);
     setItems([]);
-    setFaceCropCache({});
+    thumbnailUrlsRef.current.splice(0).forEach((url) => URL.revokeObjectURL(url));
+    setThumbnails({});
+    setPreviews({});
     setDecisions({});
     setRatings({});
     setLabels({});
@@ -396,18 +412,24 @@ export default function AlbumCullPage() {
     setLocalAction({ kind: "idle" });
     setMatchedSession(null);
     setSessionSavedAt(null);
+    lastViewedPathRef.current = null;
+    setReviewPath(null);
+    setAnalysisSaveError(false);
     activeRestoreRef.current = null;
   }
 
   async function applyScanResult(result: LocalFolderScanResult, preferredSession?: SavedCullSession) {
-    setScanResult(result);
     if (!albumId) return;
     const session =
-      preferredSession ?? (await loadCullSession(sessionKey(albumId, result.folderName)).catch(() => undefined));
+      preferredSession ?? (await loadCullSession(sessionKey(albumId, result.folderName)).catch(() => {
+        setSessionSaveError(true);
+        return undefined;
+      }));
     if (session) {
       setMatchedSession(session);
       setRestoreMatched(true);
     }
+    setScanResult(result);
   }
 
   async function handlePickFolder() {
@@ -456,7 +478,13 @@ export default function AlbumCullPage() {
     if (!window.confirm(`Xoá phiên culling đã lưu của thư mục "${session.folderName}"? File ảnh không bị ảnh hưởng.`)) {
       return;
     }
-    await deleteCullSession(session.key).catch(() => {});
+    try {
+      await sessionWriteRef.current;
+      await deleteCullSession(session.key);
+    } catch {
+      setScanError("Không xoá được phiên culling đã lưu.");
+      return;
+    }
     setSavedSessions((prev) => prev.filter((s) => s.key !== session.key));
     if (matchedSession?.key === session.key) setMatchedSession(null);
   }
@@ -489,14 +517,14 @@ export default function AlbumCullPage() {
     const flag = classifyCullingFlag(item.metrics, undefined, scoringConfigRef.current);
     aiFlagRef.current.set(path, flag);
     const saved = savedStateFor(activeRestoreRef.current, path, item.file.file);
-    if (saved?.overridden) restoredOverrideRef.current.add(path);
+    if (saved?.overridden) manualDecisionPathsRef.current.add(path);
     setDecisions((prev) => ({ ...prev, [path]: saved?.overridden ? saved.decision : flag }));
     if (saved && saved.rating > 0) setRatings((prev) => ({ ...prev, [path]: saved.rating }));
     if (saved?.label) setLabels((prev) => ({ ...prev, [path]: saved.label! }));
   }
 
-  async function handleAnalyze() {
-    if (!scanResult) return;
+  async function handleAnalyze(resume = false) {
+    if (!scanResult || !albumId || abortRef.current || handoffInFlightRef.current) return;
     // RAW-only import: ảnh chỉ có RAW cũng được phân tích (preview nhúng / giải mã RAW).
     const primaryFiles = importItems.map((item) => item.primary);
     if (primaryFiles.length === 0) {
@@ -505,51 +533,89 @@ export default function AlbumCullPage() {
     }
 
     setRunError(null);
+    setHandoffError(null);
     setIsRunning(true);
     setProgress(null);
-    setItems([]);
-    setDecisions({});
-    setRatings({});
-    setLabels({});
-    setHistory(EMPTY_HISTORY);
-    setSelectedPaths(new Set());
-    setDecisionFilter("all");
-    aiFlagRef.current = new Map();
-    restoredOverrideRef.current = new Set();
+    const restore = !resume && matchedSession && restoreMatched ? matchedSession : null;
+    if (!resume) {
+      setItems([]);
+      setDecisions({});
+      setRatings({});
+      setLabels({});
+      setHistory(EMPTY_HISTORY);
+      setSelectedPaths(new Set());
+      setDecisionFilter("all");
+      aiFlagRef.current = new Map();
+      manualDecisionPathsRef.current = new Set();
 
-    // Khôi phục phiên: áp preset + độ lệch giờ máy ảnh đã lưu TRƯỚC khi ảnh đầu tiên về.
-    const restore = matchedSession && restoreMatched ? matchedSession : null;
-    activeRestoreRef.current = restore;
-    lastViewedPathRef.current = restore?.lastViewedPath ?? null;
-    setResumePath(restore?.lastViewedPath ?? null);
-    if (restore) {
-      const restoredPreset = getCullingPreset(restore.presetId);
-      setPresetId(restoredPreset.id);
-      scoringConfigRef.current = restoredPreset.config;
-      setCameraOffsets(restore.cameraOffsets ?? {});
+      // Khôi phục phiên: áp preset + độ lệch giờ máy ảnh đã lưu TRƯỚC khi ảnh đầu tiên về.
+      activeRestoreRef.current = restore;
+      sessionStartedRef.current = true;
+      lastViewedPathRef.current = restore?.lastViewedPath ?? null;
+      setResumePath(restore?.lastViewedPath ?? null);
+      if (restore) {
+        const restoredPreset = getCullingPreset(restore.presetId);
+        setPresetId(restoredPreset.id);
+        scoringConfigRef.current = restoredPreset.config;
+        setCameraOffsets(restore.cameraOffsets ?? {});
+      }
+
+      inputIndexRef.current = new Map();
     }
+    const key = sessionKey(albumId, scanResult.folderName);
+    const pairedRawByPath = new Map(
+      importItems.map(({ primary, jpg, raw }) => [primary.relativePath, jpg ? raw?.file ?? null : null])
+    );
+    const pairedRawFile = (file: (typeof primaryFiles)[number]) =>
+      pairedRawByPath.get(file.relativePath) ?? null;
 
-    inputIndexRef.current = new Map();
-    const { promise, abort } = runCullingTestInWorker(primaryFiles, {
-      onProgress: setProgress,
-      onItem: handleItem,
-      // Ảnh có RAW cùng cặp: phân tích trên preview nhúng trong RAW (nhanh hơn decode JPEG).
-      // Ảnh RAW-only: file chính đã là RAW, pipeline tự xử lý.
-      pairedRawFile: (file) => {
-        const importItem = importItemByPath.get(file.relativePath);
-        return importItem?.jpg ? importItem.raw?.file ?? null : null;
-      },
-    });
-    abortRef.current = abort;
-
+    let stopped = false;
+    abortRef.current = () => { stopped = true; };
     try {
+      const cached = restore ? await loadCullAnalysis(key).catch(() => {
+        setAnalysisSaveError(true);
+        return undefined;
+      }) : undefined;
+      if (stopped || !mountedRef.current) return;
+      const completedPaths = new Set(resume ? items.map((item) => item.file.relativePath) : []);
+      const pending: number[] = [];
+      primaryFiles.forEach((file, index) => {
+        if (completedPaths.has(file.relativePath)) {
+          inputIndexRef.current.set(file.relativePath, index);
+          return;
+        }
+        const result = cached?.(file.relativePath, file.file, pairedRawFile(file));
+        if (result) handleItem({ ...result, file }, index);
+        else pending.push(index);
+      });
+      const restoredCount = primaryFiles.length - pending.length;
+      if (pending.length === 0) return;
+
+      const { promise, abort } = runCullingTestInWorker(pending.map((index) => primaryFiles[index]), {
+        onProgress: (progress) => mountedRef.current && setProgress({
+          ...progress,
+          processed: progress.processed + restoredCount,
+          total: primaryFiles.length,
+        }),
+        onItem: (item, index) => {
+          if (mountedRef.current) handleItem(item, pending[index]);
+          if (item.error) return;
+          const { file, ...result } = item;
+          void saveCullAnalysis(key, file.relativePath, file.file, pairedRawFile(file), result)
+            .catch(() => {
+              if (mountedRef.current) setAnalysisSaveError(true);
+            });
+        },
+        pairedRawFile,
+      });
+      abortRef.current = abort;
       await promise;
     } catch (err) {
       setRunError(
         err instanceof Error ? err.message : "Lỗi không xác định khi phân tích ảnh"
       );
     } finally {
-      setIsRunning(false);
+      if (mountedRef.current) setIsRunning(false);
       abortRef.current = null;
     }
   }
@@ -583,6 +649,9 @@ export default function AlbumCullPage() {
     () => (scanResult ? summarizeImport(scanResult.pairing) : null),
     [scanResult]
   );
+
+  const analyzedPaths = new Set(items.map((item) => item.file.relativePath));
+  const remainingCount = importItems.filter(({ primary }) => !analyzedPaths.has(primary.relativePath)).length;
 
   // Bước 1.9 — mỗi ảnh đã duyệt kèm đủ file của nó (RAW + JPG, hoặc chỉ 1 trong 2) để hành
   // động sao chép/chuyển áp dụng trên cả cặp. Ảnh đã chuyển vào thư mục loại thì bỏ qua.
@@ -870,7 +939,7 @@ export default function AlbumCullPage() {
       const next = { ...prev };
       for (const { path, oldFlag, flag } of updates) {
         // PTG đã tự đổi màu ảnh này -> giữ quyết định của PTG.
-        if (prev[path] === oldFlag && !restoredOverrideRef.current.has(path)) next[path] = flag;
+        if (prev[path] === oldFlag && !manualDecisionPathsRef.current.has(path)) next[path] = flag;
       }
       return next;
     });
@@ -882,9 +951,17 @@ export default function AlbumCullPage() {
     const ratingEdits = edits.filter((e) => e.field === "rating");
     const labelEdits = edits.filter((e) => e.field === "label");
     if (decisionEdits.length > 0) {
+      for (const edit of decisionEdits) {
+        if (edit.afterOverride === true) manualDecisionPathsRef.current.add(edit.path);
+        else if (edit.afterOverride === false) manualDecisionPathsRef.current.delete(edit.path);
+      }
       setDecisions((prev) => {
         const next = { ...prev };
-        for (const edit of decisionEdits) next[edit.path] = edit.after;
+        for (const edit of decisionEdits) {
+          next[edit.path] = edit.afterOverride === false
+            ? aiFlagRef.current.get(edit.path) ?? edit.after
+            : edit.after;
+        }
         return next;
       });
     }
@@ -911,6 +988,7 @@ export default function AlbumCullPage() {
   }, []);
 
   function commitEdits(edits: CullEdit[]) {
+    if (handoffInFlightRef.current) return;
     const step = effectiveEdits(edits);
     if (step.length === 0) return;
     applyEdits(step);
@@ -919,7 +997,14 @@ export default function AlbumCullPage() {
 
   function setDecisionFor(paths: string[], decision: Decision) {
     commitEdits(
-      paths.map((path) => ({ path, field: "decision", before: decisions[path] ?? "yellow", after: decision }))
+      paths.map((path) => ({
+        path,
+        field: "decision",
+        before: decisions[path] ?? "yellow",
+        after: decision,
+        beforeOverride: manualDecisionPathsRef.current.has(path),
+        afterOverride: true,
+      }))
     );
   }
 
@@ -932,6 +1017,7 @@ export default function AlbumCullPage() {
   }
 
   function handleUndo() {
+    if (handoffInFlightRef.current) return;
     const result = undoStep(history);
     if (!result) return;
     applyEdits(result.apply);
@@ -939,6 +1025,7 @@ export default function AlbumCullPage() {
   }
 
   function handleRedo() {
+    if (handoffInFlightRef.current) return;
     const result = redoStep(history);
     if (!result) return;
     applyEdits(result.apply);
@@ -967,10 +1054,32 @@ export default function AlbumCullPage() {
     return () => window.removeEventListener("keydown", listener);
   }, []);
 
-  // --- Sprint 2: tự lưu phiên culling (IndexedDB), trễ 800ms sau thao tác cuối ---
+  // Lưu theo nhịp cố định để kết quả worker trả liên tục không hoãn lưu vô hạn.
+  function flushSessionSave() {
+    if (sessionSaveTimerRef.current !== null) window.clearTimeout(sessionSaveTimerRef.current);
+    sessionSaveTimerRef.current = null;
+    const save = pendingSessionSaveRef.current;
+    pendingSessionSaveRef.current = null;
+    save?.();
+  }
+
   useEffect(() => {
-    if (!albumId || !scanResult || items.length === 0) return;
-    const timer = window.setTimeout(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") flushSessionSave();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", flushSessionSave);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", flushSessionSave);
+      flushSessionSave();
+    };
+  }, []);
+
+  const sessionStartedRef = useRef(false);
+  useEffect(() => {
+    if (!albumId || !scanResult || !sessionStartedRef.current) return;
+    pendingSessionSaveRef.current = () => {
       const base = activeRestoreRef.current;
       // Giữ lại trạng thái đã lưu của ảnh CHƯA phân tích lại trong lượt này (dừng giữa chừng).
       const photos: Record<string, SavedPhotoState> = { ...(base?.photos ?? {}) };
@@ -981,7 +1090,7 @@ export default function AlbumCullPage() {
           size: item.file.file.size,
           lastModified: item.file.file.lastModified,
           decision,
-          overridden: decision !== aiFlagRef.current.get(path),
+          overridden: manualDecisionPathsRef.current.has(path) || decision !== aiFlagRef.current.get(path),
           rating: ratings[path] ?? 0,
           label: labels[path] ?? null,
         };
@@ -998,15 +1107,25 @@ export default function AlbumCullPage() {
         rootHandle: scanResult.rootHandle,
       };
       activeRestoreRef.current = session;
-      saveCullSession(session)
-        .then(() => {
-          setSessionSavedAt(session.savedAt);
-          setSavedSessions((prev) => [session, ...prev.filter((s) => s.key !== session.key)]);
-        })
-        .catch((err) => console.error("Không lưu được phiên culling:", err));
-    }, 800);
-    return () => window.clearTimeout(timer);
-  }, [albumId, scanResult, items, decisions, ratings, labels, presetId, cameraOffsets]);
+      sessionWriteRef.current = sessionWriteRef.current.then(async () => {
+        try {
+          const saved = await saveCullSession(session);
+          setSessionSaveError(false);
+          if (activeRestoreRef.current?.key === saved.key) setSessionSavedAt(saved.savedAt);
+          setSavedSessions((prev) => [saved, ...prev.filter((s) => s.key !== saved.key)]);
+        } catch {
+          setSessionSaveError(true);
+        }
+      });
+    };
+    if (items.length === 0 || !isRunning) flushSessionSave();
+    else sessionSaveTimerRef.current ??= window.setTimeout(flushSessionSave, 500);
+  }, [albumId, scanResult, items, decisions, ratings, labels, presetId, cameraOffsets, reviewPath, isRunning]);
+
+  // Lưu thao tác của người dùng ngay cả khi worker vẫn đang trả kết quả.
+  useEffect(() => {
+    flushSessionSave();
+  }, [history, reviewPath]);
 
   // Bug fix — thứ tự ảnh khi duyệt (mở/Trước/Sau trong review) phải khớp với thứ tự ĐANG
   // HIỂN THỊ trên lưới, không phải thứ tự `items` gốc (thứ tự worker xử lý xong từng ảnh —
@@ -1045,6 +1164,7 @@ export default function AlbumCullPage() {
     displayOrderItems.forEach((item, index) => map.set(item.file.relativePath, index));
     return map;
   }, [displayOrderItems]);
+  const reviewIndex = reviewPath === null ? null : pathToIndex.get(reviewPath) ?? null;
 
   function toggleBurst(burstId: number) {
     setExpandedBursts((prev) => {
@@ -1115,8 +1235,10 @@ export default function AlbumCullPage() {
 
   const selectReviewIndex = useCallback((index: number | null) => {
     exitReviewZoom();
-    setReviewIndex(index);
-  }, [exitReviewZoom]);
+    const path = index === null ? null : displayOrderItems[index]?.file.relativePath ?? null;
+    if (path !== null) lastViewedPathRef.current = path;
+    setReviewPath(path);
+  }, [displayOrderItems, exitReviewZoom]);
 
   const moveTo = useCallback(
     (startIndex: number, direction: 1 | -1) => {
@@ -1175,104 +1297,90 @@ export default function AlbumCullPage() {
   // mỗi ảnh "giữ" upload kèm đúng scene_id/burst_cluster_id/is_best_in_cluster — cho phép
   // Client Portal nhận diện ảnh cùng cụm (công cụ so sánh song song, Bước 2.3).
   async function handleContinueToUpload() {
-    const sceneIdMap = new Map<number, string>();
-    const burstIdMap = new Map<number, string>();
+    if (!albumId || isRunning || abortRef.current || handoffInFlightRef.current ||
+        localAction.kind === "running" || counts.keep === 0) return;
+    if (remainingCount > 0 && !window.confirm(
+      `Còn ${remainingCount} ảnh chưa phân tích. Chỉ đưa các ảnh đang được đánh dấu Giữ vào hàng đợi?`
+    )) return;
 
+    handoffInFlightRef.current = true;
+    setPreparingUpload(true);
+    setHandoffError(null);
     try {
-      if (albumId && scenes.length > 0) {
-        const { data: sceneRes } = await api.post<{
-          scenes: { id: string }[];
-        }>(`/api/albums/${albumId}/scenes`, {
-          scenes: scenes.map((scene) => ({
-            started_at: new Date(scene.startMs).toISOString(),
-            ended_at: new Date(scene.endMs).toISOString(),
-            sort_order: scene.sceneId,
-          })),
-        });
-        scenes.forEach((scene, index) => {
-          sceneIdMap.set(scene.sceneId, sceneRes.scenes[index].id);
-        });
+      const { sceneIdMap, burstIdMap } = await saveCullGrouping(albumId, scenes.map((scene) => ({
+        sceneId: scene.sceneId,
+        startedAt: new Date(scene.startMs).toISOString(),
+        endedAt: new Date(scene.endMs).toISOString(),
+        bursts: scene.bursts.map((burst) => ({
+          burstId: burst.burstId,
+          paths: burst.items.map((item) => item.file.relativePath),
+        })),
+      })));
+      if (!mountedRef.current) return;
 
-        const burstEntries = scenes.flatMap((scene) =>
-          scene.bursts.map((burst) => ({
-            localSceneId: scene.sceneId,
-            localBurstId: burst.burstId,
-          }))
-        );
-        if (burstEntries.length > 0) {
-          const { data: burstRes } = await api.post<{
-            clusters: { id: string }[];
-          }>(`/api/albums/${albumId}/burst-clusters`, {
-            clusters: burstEntries.map((entry) => ({
-              scene_id: sceneIdMap.get(entry.localSceneId) ?? null,
-            })),
-          });
-          burstEntries.forEach((entry, index) => {
-            burstIdMap.set(entry.localBurstId, burstRes.clusters[index].id);
-          });
+      const groupingByPath = new Map<
+        string,
+        { localSceneId: number; localBurstId: number; isBest: boolean }
+      >();
+      for (const scene of scenes) {
+        for (const burst of scene.bursts) {
+          for (const item of burst.items) {
+            groupingByPath.set(item.file.relativePath, {
+              localSceneId: scene.sceneId,
+              localBurstId: burst.burstId,
+              isBest: item === burst.representative,
+            });
+          }
         }
       }
-    } catch (err) {
-      // Không chặn upload nếu riêng bước lưu scene/burst lỗi — ảnh vẫn upload bình thường,
-      // chỉ là Client Portal sẽ không gom được nhóm "ảnh giống nhau" cho công cụ so sánh.
-      console.error("Không lưu được scene/burst cluster:", err);
-    }
 
-    const groupingByPath = new Map<
-      string,
-      { localSceneId: number; localBurstId: number; isBest: boolean }
-    >();
-    for (const scene of scenes) {
-      for (const burst of scene.bursts) {
-        for (const item of burst.items) {
-          groupingByPath.set(item.file.relativePath, {
-            localSceneId: scene.sceneId,
-            localBurstId: burst.burstId,
-            isBest: item === burst.representative,
-          });
-        }
+      // Upload theo thứ tự chụp (buổi chụp -> cụm burst -> ảnh) — ảnh đầu buổi lên Drive trước.
+      // Kèm kết quả AI đã có để BE lưu và để bước chuẩn bị upload dùng lại hộp khuôn mặt (cắt
+      // khuôn mặt cho Face Search) thay vì dò lại.
+      const keptUploadItems: UploadQueueItem[] = scenes
+        .flatMap((scene) => scene.bursts.flatMap((burst) => burst.items))
+        .filter(
+          (item) =>
+            (decisions[item.file.relativePath] ?? "yellow") === "green" && !movedPaths.has(item.file.relativePath)
+        )
+        .map((item) => {
+          const path = item.file.relativePath;
+          const grouping = groupingByPath.get(path);
+          const { eyeStatus } = item.metrics;
+          const pairedRaw = importItemByPath.get(path)?.raw ?? null;
+          return {
+            // File chính: JPG, hoặc chính file RAW với ảnh RAW-only.
+            file: item.file.file,
+            // Sprint 3 — RAW cùng cặp (album lưu RAW) + handle để tiếp tục upload sau khi tải lại trang.
+            rawFile: pairedRaw && pairedRaw !== item.file ? pairedRaw.file : undefined,
+            handle: item.file.handle,
+            rawHandle: pairedRaw && pairedRaw !== item.file ? pairedRaw.handle : undefined,
+            rootHandle: scanResult?.rootHandle,
+            cameraOffsetSeconds: cameraOffsets[cameraKeyOf(item.sceneSignals.camera)] ?? 0,
+            sceneId: grouping ? sceneIdMap.get(grouping.localSceneId) : undefined,
+            burstClusterId: grouping ? burstIdMap.get(grouping.localBurstId) : undefined,
+            isBestInCluster: grouping?.isBest ?? false,
+            // Ảnh phân tích lỗi không có kết quả dò mặt — để bước chuẩn bị upload tự dò.
+            faceBoxes: item.error ? undefined : item.metrics.faces.map((face) => face.box),
+            sharpnessScore: item.error
+              ? undefined
+              : Math.round(scorePhoto(item.metrics, false, scoringConfig).focus * 100),
+            eyeStatus: item.error || eyeStatus === "no_face" ? undefined : eyeStatus,
+            cullingFlag: item.error
+              ? undefined
+              : classifyCullingFlag(item.metrics, analysisByPath.get(path), scoringConfig),
+          };
+        });
+
+      navigate(`/admin/albums/${albumId}`, { state: { keptUploadItems } });
+    } catch {
+      if (mountedRef.current) {
+        setHandoffError("Không lưu được nhóm ảnh. Kiểm tra kết nối rồi bấm Tiếp tục upload để thử lại.");
       }
+    } finally {
+      handoffInFlightRef.current = false;
+      if (mountedRef.current) setPreparingUpload(false);
     }
-
-    // Upload theo thứ tự chụp (buổi chụp -> cụm burst -> ảnh) — ảnh đầu buổi lên Drive trước.
-    // Kèm kết quả AI đã có để BE lưu và để bước chuẩn bị upload dùng lại hộp khuôn mặt (cắt
-    // khuôn mặt cho Face Search) thay vì dò lại.
-    const keptUploadItems: UploadQueueItem[] = scenes
-      .flatMap((scene) => scene.bursts.flatMap((burst) => burst.items))
-      .filter(
-        (item) =>
-          (decisions[item.file.relativePath] ?? "yellow") === "green" && !movedPaths.has(item.file.relativePath)
-      )
-      .map((item) => {
-        const path = item.file.relativePath;
-        const grouping = groupingByPath.get(path);
-        const { eyeStatus } = item.metrics;
-        const pairedRaw = importItemByPath.get(path)?.raw ?? null;
-        return {
-          // File chính: JPG, hoặc chính file RAW với ảnh RAW-only.
-          file: item.file.file,
-          // Sprint 3 — RAW cùng cặp (album lưu RAW) + handle để tiếp tục upload sau khi tải lại trang.
-          rawFile: pairedRaw && pairedRaw !== item.file ? pairedRaw.file : undefined,
-          handle: item.file.handle,
-          rawHandle: pairedRaw && pairedRaw !== item.file ? pairedRaw.handle : undefined,
-          rootHandle: scanResult?.rootHandle,
-          cameraOffsetSeconds: cameraOffsets[cameraKeyOf(item.sceneSignals.camera)] ?? 0,
-          sceneId: grouping ? sceneIdMap.get(grouping.localSceneId) : undefined,
-          burstClusterId: grouping ? burstIdMap.get(grouping.localBurstId) : undefined,
-          isBestInCluster: grouping?.isBest ?? false,
-          // Ảnh phân tích lỗi không có kết quả dò mặt — để bước chuẩn bị upload tự dò.
-          faceBoxes: item.error ? undefined : item.metrics.faces.map((face) => face.box),
-          sharpnessScore: item.error
-            ? undefined
-            : Math.round(scorePhoto(item.metrics, false, scoringConfig).focus * 100),
-          eyeStatus: item.error || eyeStatus === "no_face" ? undefined : eyeStatus,
-          cullingFlag: item.error
-            ? undefined
-            : classifyCullingFlag(item.metrics, analysisByPath.get(path), scoringConfig),
-        };
-      });
-
-    navigate(`/admin/albums/${albumId}`, { state: { keptUploadItems } });
   }
 
   // Bước hiệu năng — đo bề rộng vùng lưới để tự tính số cột (thay Tailwind grid-cols-*
@@ -1783,30 +1891,37 @@ export default function AlbumCullPage() {
     });
   }, [reviewIndex]);
 
-  // Bước 1.8 — Close-up Panel: crop riêng từng khuôn mặt cho ảnh nhóm đông người (>1 mặt),
-  // chỉ khi đang xem ảnh đó (không crop trước hàng loạt), huỷ URL cũ khi đổi ảnh/rời trang.
-  const [faceCropCache, setFaceCropCache] = useState<Record<string, string[]>>({});
-  const faceCropPath = currentItem?.file.relativePath;
-  const cachedFaceCrops = faceCropPath ? faceCropCache[faceCropPath] : undefined;
-  const faceCrops = cachedFaceCrops ?? [];
+  const [faceCropResult, setFaceCropResult] = useState<{
+    item: CullingTestItem;
+    urls: string[];
+    signal: AbortSignal;
+  } | null>(null);
+  const faceCrops = faceCropResult?.item === currentItem && !faceCropResult.signal.aborted
+    ? faceCropResult.urls
+    : [];
   useEffect(() => {
-    if (!currentItem || !faceCropPath || cachedFaceCrops || currentItem.metrics.faces.length <= 1) return;
-    let cancelled = false;
-    Promise.allSettled(
-      currentItem.metrics.faces.map((face) => cropFaceFromFile(currentItem.file.file, face.box))
-    ).then((results) => {
-      const urls = results.map((result) => result.status === "fulfilled" ? result.value : "");
-      if (cancelled) {
-        urls.filter(Boolean).forEach((url) => URL.revokeObjectURL(url));
+    if (!currentItem || currentItem.metrics.faces.length <= 1) return;
+    const controller = new AbortController();
+    let urls: string[] = [];
+    cropFacesFromFile(
+      currentItem.file.file,
+      currentItem.metrics.faces.map((face) => face.box),
+      controller.signal
+    ).then((result) => {
+      if (controller.signal.aborted) {
+        result.filter(Boolean).forEach((url) => URL.revokeObjectURL(url));
         return;
       }
-      thumbnailUrlsRef.current.push(...urls.filter(Boolean));
-      setFaceCropCache((cache) => ({ ...cache, [faceCropPath]: urls }));
+      urls = result;
+      if (urls.some(Boolean)) setFaceCropResult({ item: currentItem, urls, signal: controller.signal });
+    }).catch(() => {
+      // Nếu ảnh gốc không giải mã được, vẫn hiển thị bản preview.
     });
     return () => {
-      cancelled = true;
+      controller.abort();
+      urls.filter(Boolean).forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [currentItem, faceCropPath, cachedFaceCrops]);
+  }, [currentItem]);
 
   const reviewDialogRef = useRef<HTMLDivElement>(null);
   const reviewCloseRef = useRef<HTMLButtonElement>(null);
@@ -1829,11 +1944,6 @@ export default function AlbumCullPage() {
         document.body.style.overflow = prev;
       };
     }
-  }, [currentItem]);
-
-  // Sprint 2 — nhớ ảnh đang xem để phiên khôi phục mở lại đúng chỗ.
-  useEffect(() => {
-    if (currentItem) lastViewedPathRef.current = currentItem.file.relativePath;
   }, [currentItem]);
 
   const itemByPath = useMemo(
@@ -2070,6 +2180,17 @@ export default function AlbumCullPage() {
         </Link>
       </div>
 
+      {sessionSaveError && (
+        <p role="alert" className="mt-3 text-sm text-amber-300">
+          Không truy cập được phiên culling trên trình duyệt. Các chỉnh sửa mới có thể mất khi tải lại.
+        </p>
+      )}
+      {analysisSaveError && (
+        <p role="status" className="mt-3 text-sm text-amber-300">
+          Một số kết quả phân tích không lưu được và có thể phải phân tích lại khi mở phiên.
+        </p>
+      )}
+
       {!scanResult && (
         <div className="mt-6">
           <button
@@ -2089,7 +2210,7 @@ export default function AlbumCullPage() {
             <div className="mt-6 rounded-lg border border-white/10 bg-zinc-900 p-4">
               <h3 className="text-sm font-semibold text-zinc-100">Phiên culling đã lưu trên máy này</h3>
               <p className="mt-1 text-xs text-zinc-400">
-                Quyết định, sao và nhãn màu được tự lưu. Mở lại để phân tích lại thư mục và tiếp tục đúng chỗ.
+                Quyết định, sao, nhãn màu và ảnh đã phân tích được tự lưu trên trình duyệt này.
               </p>
               <ul className="mt-3 divide-y divide-white/5">
                 {savedSessions.map((session) => (
@@ -2190,7 +2311,7 @@ export default function AlbumCullPage() {
               </label>
               {!restoreMatched && (
                 <p className="mt-1 text-xs text-amber-300">
-                  Bắt đầu mới sẽ ghi đè phiên đã lưu ngay khi bạn chỉnh ảnh đầu tiên.
+                  Bắt đầu mới sẽ thay thế các lượt chọn đã lưu của phiên này.
                 </p>
               )}
             </div>
@@ -2212,10 +2333,10 @@ export default function AlbumCullPage() {
           </span>
           <button
             type="button"
-            onClick={handleAnalyze}
+            onClick={() => void handleAnalyze()}
             className="rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-400"
           >
-            Bắt đầu phân tích
+            {matchedSession && restoreMatched ? "Tiếp tục phiên culling" : "Bắt đầu phân tích"}
           </button>
           <button
             type="button"
@@ -2234,17 +2355,34 @@ export default function AlbumCullPage() {
         </p>
       )}
 
-      {isRunning && progress && (
+      {!isRunning && items.length > 0 && remainingCount > 0 && (
+        <div className="mt-3 flex flex-wrap items-center gap-3 text-sm text-zinc-300">
+          <span>Còn {remainingCount} ảnh chưa phân tích.</span>
+          <button
+            type="button"
+            disabled={preparingUpload || localAction.kind === "running"}
+            onClick={() => void handleAnalyze(true)}
+            className="rounded-lg bg-indigo-500 px-3 py-1.5 font-medium text-white disabled:opacity-50"
+          >
+            Tiếp tục phân tích
+          </button>
+        </div>
+      )}
+
+      {isRunning && (
         <div className="mt-4 rounded-lg border border-white/10 bg-zinc-900 p-3 text-sm">
           <div className="flex items-center justify-between">
             <span className="text-zinc-100">
-              Đang phân tích {progress.processed}/{progress.total}:{" "}
-              {progress.currentFileName}
+              {progress
+                ? `Đang phân tích ${progress.processed}/${progress.total} · ${progress.currentFileName}`
+                : "Đang chuẩn bị phân tích…"}
             </span>
             <div className="flex items-center gap-3">
-              <span className="font-mono text-xs tracking-wider text-zinc-400">
-                {progress.imagesPerSecond.toFixed(2)} ảnh/giây
-              </span>
+              {progress && (
+                <span className="font-mono text-xs tracking-wider text-zinc-400">
+                  {progress.imagesPerSecond.toFixed(2)} ảnh/giây
+                </span>
+              )}
               <button
                 type="button"
                 onClick={handleStopAnalyze}
@@ -2258,7 +2396,7 @@ export default function AlbumCullPage() {
             <div
               className="h-full rounded-full bg-indigo-500 transition"
               style={{
-                width: `${(progress.processed / progress.total) * 100}%`,
+                width: `${progress ? (progress.processed / progress.total) * 100 : 0}%`,
               }}
             />
           </div>
@@ -2641,7 +2779,7 @@ export default function AlbumCullPage() {
                 type="button"
                 onClick={handleCopyKept}
                 disabled={
-                  keptPairs.length === 0 || localAction.kind === "running"
+                  keptPairs.length === 0 || preparingUpload || localAction.kind === "running"
                 }
                 className="rounded-lg border border-white/10 px-3 py-1.5 text-sm font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
               >
@@ -2651,7 +2789,7 @@ export default function AlbumCullPage() {
                 type="button"
                 onClick={handleQuarantineRejected}
                 disabled={
-                  rejectedPairs.length === 0 || localAction.kind === "running"
+                  rejectedPairs.length === 0 || preparingUpload || localAction.kind === "running"
                 }
                 className="rounded-lg border border-amber-500/30 px-3 py-1.5 text-sm font-medium text-amber-200 hover:bg-amber-950/40 disabled:opacity-50"
               >
@@ -2661,6 +2799,11 @@ export default function AlbumCullPage() {
 
           </div>
 
+          {handoffError && (
+            <p role="alert" className="mt-3 rounded-md bg-red-950/50 px-3 py-2 text-sm text-red-300">
+              {handoffError}
+            </p>
+          )}
           <div className="sticky bottom-0 mt-6 flex items-center justify-between rounded-lg border border-white/10 bg-zinc-950/95 px-4 py-3 text-sm shadow-md backdrop-blur">
             <span className="font-mono tracking-wider text-zinc-400">
               {counts.total} ảnh · Giữ {counts.keep} · Xem lại {counts.review} ·
@@ -2669,10 +2812,10 @@ export default function AlbumCullPage() {
             <button
               type="button"
               onClick={handleContinueToUpload}
-              disabled={counts.keep === 0}
+              disabled={isRunning || preparingUpload || localAction.kind === "running" || counts.keep === 0}
               className="rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-400 disabled:opacity-50"
             >
-              Tiếp tục upload {counts.keep} ảnh đã giữ
+              {preparingUpload ? "Đang chuẩn bị upload…" : `Tiếp tục upload ${counts.keep} ảnh đã giữ`}
             </button>
           </div>
         </div>

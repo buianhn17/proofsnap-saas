@@ -201,7 +201,7 @@ test("S1: a login without the Drive permission is refused", async () => {
   assert.equal(sessionFrom(res), null);
 });
 
-test("S1: client tokens are not admin sessions; logout and logout-all revoke server-side", async () => {
+test("S1: logout persists without Redis and logout-all revokes all sessions", async (t) => {
   const clientToken = jwt.sign({ role: "client", albumId: randomUUID(), clientName: "x", clientPhone: "0911600999" }, process.env.JWT_SECRET);
   assert.equal((await request(app).get("/api/auth/me").set("Cookie", `session_token=${clientToken}`)).statusCode, 401);
 
@@ -218,7 +218,9 @@ test("S1: client tokens are not admin sessions; logout and logout-all revoke ser
   const laptop = sign();
   const phone = sign();
   assert.equal((await request(app).get("/api/auth/me").set("Cookie", laptop)).statusCode, 200);
-  await request(app).post("/api/auth/logout").set("Cookie", laptop);
+  t.mock.method(redis, "exists", async () => { throw new Error("Redis unavailable"); });
+  t.mock.method(redis, "set", async () => { throw new Error("Redis unavailable"); });
+  assert.equal((await request(app).post("/api/auth/logout").set("Cookie", laptop)).status, 200);
   assert.equal((await request(app).get("/api/auth/me").set("Cookie", laptop)).statusCode, 401, "token đã đăng xuất không dùng lại được");
   assert.equal((await request(app).get("/api/auth/me").set("Cookie", phone)).statusCode, 200, "thiết bị khác vẫn đăng nhập");
 

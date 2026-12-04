@@ -33,6 +33,19 @@ async function create(req, res, next) {
       throw badRequest(`scenes phải là mảng có từ 1 đến ${MAX_SCENES_PER_REQUEST} phần tử`);
     }
 
+    const keys = new Set();
+    for (const [index, entry] of scenes.entries()) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw badRequest(`scenes[${index}] phải là một đối tượng`);
+      }
+      if (entry.cull_key === undefined) continue;
+      if (typeof entry.cull_key !== "string" || !/^[a-f0-9]{64}:[0-9]+$/.test(entry.cull_key) ||
+          entry.cull_key.length > 80 || keys.has(entry.cull_key)) {
+        throw badRequest(`cull_key của scenes[${index}] không hợp lệ hoặc bị trùng`);
+      }
+      keys.add(entry.cull_key);
+    }
+
     const normalized = scenes.map((scene, index) => {
       if (typeof scene.sort_order !== "undefined" && !Number.isInteger(scene.sort_order)) {
         throw badRequest(`sort_order của scenes[${index}] không hợp lệ`);
@@ -42,6 +55,7 @@ async function create(req, res, next) {
         startedAt: parseOptionalDate(scene.started_at, `scenes[${index}].started_at`),
         endedAt: parseOptionalDate(scene.ended_at, `scenes[${index}].ended_at`),
         sortOrder: scene.sort_order ?? index,
+        cullKey: scene.cull_key ?? null,
       };
     });
 

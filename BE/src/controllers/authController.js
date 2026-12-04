@@ -148,7 +148,8 @@ async function googleCallback(req, res) {
     });
     res.redirect(new URL("/admin/dashboard", process.env.CLIENT_URL).toString());
   } catch (err) {
-    console.error("Lỗi Google OAuth callback:", err.message);
+    if (process.env.NODE_ENV === "production") console.error("Lỗi Google OAuth callback");
+    else console.error("Lỗi Google OAuth callback:", err.message);
     redirectToLoginWithError(res, "oauth_failed");
   }
 }
@@ -173,12 +174,19 @@ async function me(req, res, next) {
 }
 
 /** Đăng xuất thiết bị này: xoá cookie + thu hồi token phía server. */
-async function logout(req, res) {
-  const token = req.cookies?.session_token;
-  const payload = token ? await verifyPhotographerSession(token).catch(() => null) : null;
-  if (payload) await revokeSession(payload);
-  res.clearCookie("session_token", sessionCookieOptions());
-  res.json({ message: "Đã đăng xuất" });
+async function logout(req, res, next) {
+  try {
+    const token = req.cookies?.session_token;
+    const payload = token ? await verifyPhotographerSession(token) : null;
+    if (payload) {
+      if (payload.jti) await revokeSession(payload);
+      else await bumpSessionVersion(payload.photographerId);
+    }
+    res.clearCookie("session_token", sessionCookieOptions());
+    res.json({ message: "Đã đăng xuất" });
+  } catch (error) {
+    next(error);
+  }
 }
 
 /** Đăng xuất mọi thiết bị (VD nghi bị lộ phiên). */

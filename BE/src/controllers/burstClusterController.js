@@ -26,16 +26,34 @@ async function create(req, res, next) {
       throw badRequest(`clusters phải là mảng có từ 1 đến ${MAX_CLUSTERS_PER_REQUEST} phần tử`);
     }
 
+    const keys = new Set();
+    for (const [index, entry] of clusters.entries()) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw badRequest(`clusters[${index}] phải là một đối tượng`);
+      }
+      if (entry.cull_key === undefined) continue;
+      if (typeof entry.cull_key !== "string" || !/^[a-f0-9]{64}:[0-9]+$/.test(entry.cull_key) ||
+          entry.cull_key.length > 80 || keys.has(entry.cull_key)) {
+        throw badRequest(`cull_key của clusters[${index}] không hợp lệ hoặc bị trùng`);
+      }
+      keys.add(entry.cull_key);
+    }
+
     const normalized = [];
+    const verifiedScenes = new Set();
     for (const [index, cluster] of clusters.entries()) {
       const sceneId = cluster.scene_id ?? null;
-      if (sceneId !== null) {
+      if (sceneId !== null && !verifiedScenes.has(sceneId)) {
+        if (typeof sceneId !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sceneId)) {
+          throw badRequest(`clusters[${index}].scene_id không hợp lệ`);
+        }
         const scene = await sceneModel.findByIdAndAlbum(sceneId, album.id);
         if (!scene) {
           throw badRequest(`clusters[${index}].scene_id không thuộc album này`);
         }
+        verifiedScenes.add(sceneId);
       }
-      normalized.push({ sceneId });
+      normalized.push({ sceneId, cullKey: cluster.cull_key ? `${album.id}:${cluster.cull_key}` : null });
     }
 
     const created = await burstClusterModel.createBurstClusters(normalized);

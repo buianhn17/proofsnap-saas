@@ -122,6 +122,16 @@ describe("cullHistory", () => {
     expect(redo.history.past).toHaveLength(1);
   });
 
+  it("undoes and redoes an explicit decision that agrees with the AI", () => {
+    const keep: CullEdit = {
+      path: "a.jpg", field: "decision", before: "green", after: "green",
+      beforeOverride: false, afterOverride: true,
+    };
+    const undo = undoStep(recordStep(EMPTY_HISTORY, [keep]))!;
+    expect(undo.apply).toEqual([{ ...keep, beforeOverride: true, afterOverride: false }]);
+    expect(redoStep(undo.history)?.apply).toEqual([keep]);
+  });
+
   it("drops no-op edits and clears redo on a new step", () => {
     expect(recordStep(EMPTY_HISTORY, [{ ...star, after: 0 }])).toBe(EMPTY_HISTORY);
     const undone = undoStep(recordStep(EMPTY_HISTORY, [reject]))!.history;

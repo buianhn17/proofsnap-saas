@@ -10,7 +10,12 @@ const postProductionController = require("../controllers/postProductionControlle
 const { MAX_VERSION_BYTES } = require("../services/versionService");
 
 // Sprint 5 — 1 file JPG đã chỉnh sửa (kiểm tra chữ ký JPEG ở versionService).
-const uploadVersionFile = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_VERSION_BYTES, files: 1 } });
+const { bufferedUpload, limitMultipartBody, MAX_PHOTO_BODY_BYTES, MAX_VERSION_BODY_BYTES } = require("../middlewares/uploadLimits");
+const uploadVersionFile = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_VERSION_BYTES, files: 1, fields: 4, parts: 5, fieldSize: 8 * 1024, fieldArrayIndexLimit: 0 },
+  streamHandler: limitMultipartBody(MAX_VERSION_BODY_BYTES),
+});
 const { requireAuth } = require("../middlewares/authMiddleware");
 const { rateLimit, photographerKey } = require("../middlewares/rateLimit");
 
@@ -25,7 +30,8 @@ registerUuidParams(router, ["photoId", "versionId"]);
 const MAX_FACE_CROPS = 150;
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024, files: MAX_FACE_CROPS + 2 },
+  limits: { fileSize: 25 * 1024 * 1024, files: MAX_FACE_CROPS + 2, fields: 40, fieldSize: 64 * 1024, fieldArrayIndexLimit: 0 },
+  streamHandler: limitMultipartBody(MAX_PHOTO_BODY_BYTES),
   fileFilter: (req, file, callback) => {
     const extension = file.originalname.toLowerCase();
     if (file.mimetype !== "image/jpeg" || !(extension.endsWith(".jpg") || extension.endsWith(".jpeg"))) {
@@ -89,13 +95,12 @@ router
   .post(
     requireAuth,
     uploadLimit,
-    upload.fields([
+    bufferedUpload(upload.fields([
       { name: "file", maxCount: 1 },
       // Image Engine — thumbnail ~480px tạo sẵn ở trình duyệt, lưu thành file Drive riêng.
       { name: "thumbnail", maxCount: 1 },
       { name: "face_crops", maxCount: MAX_FACE_CROPS },
-    ]),
-    photoController.upload
+    ]), photoController.upload)
   );
 
 /**
@@ -232,7 +237,7 @@ router.post("/:photoId/originals", requireAuth, uploadSessionController.createOr
  *     responses:
  *       200: { description: Ảnh JPEG }
  */
-router.post("/:photoId/versions", requireAuth, uploadLimit, uploadVersionFile.single("file"), postProductionController.uploadVersion);
+router.post("/:photoId/versions", requireAuth, uploadLimit, bufferedUpload(uploadVersionFile.single("file"), postProductionController.uploadVersion));
 router.get("/:photoId/versions/:versionId/view", requireAuth, postProductionController.viewVersion);
 
 /**

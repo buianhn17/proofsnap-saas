@@ -6,6 +6,7 @@ const { runMigrations } = require("./config/migrations");
 const { resumePendingFaceIndex } = require("./services/faceIndexQueue");
 const { startDeadlineJob } = require("./services/deadlineJob");
 const { purgeExpiredPersonalData } = require("./models/privacyModel");
+const { purgeExpiredRevocations } = require("./services/sessionTokens");
 
 // Security sprint — lưu giữ dữ liệu tối thiểu: chạy 1 lần lúc khởi động rồi mỗi 24 giờ.
 function startRetentionJob() {
@@ -17,13 +18,18 @@ function startRetentionJob() {
         }
       })
       .catch((err) => console.error("Lỗi job lưu giữ dữ liệu:", err.message));
-  run();
-  setInterval(run, 24 * 60 * 60 * 1000).unref();
+  const sweep = () => {
+    void run();
+    void purgeExpiredRevocations().catch(() => console.error("Không dọn được phiên đăng nhập đã hết hạn."));
+  };
+  sweep();
+  setInterval(sweep, 24 * 60 * 60 * 1000).unref();
 }
 
 loadEnv();
 
 const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || undefined;
 
 async function start() {
   // L2 — áp dụng migration còn thiếu TRƯỚC khi nhận request, để code mới không chạy trên
@@ -39,7 +45,7 @@ async function start() {
   }
 
   const app = createApp();
-  app.listen(PORT, () => {
+  app.listen(PORT, HOST, () => {
     console.log(`LensProof backend đang lắng nghe tại http://localhost:${PORT}`);
     // Mục 5.2 — tự khoá album khi hết hạn chọn ảnh (không chờ khách gọi API).
     startDeadlineJob();

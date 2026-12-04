@@ -98,6 +98,16 @@ async function downloadSourcesZip(req, res, next) {
   }
 }
 
+async function authorizeVersionUpload(req, _res, next) {
+  try {
+    const { task, album } = await loadTask(req, { writable: true });
+    await taskPhoto(task, album, req.params.photoId);
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
 async function uploadVersion(req, res, next) {
   try {
     const { task, album } = await loadTask(req, { writable: true });
@@ -142,4 +152,4 @@ async function submitTask(req, res, next) {
   }
 }
 
-module.exports = { getTask, downloadSource, downloadSourcesZip, uploadVersion, viewVersion, submitTask };
+module.exports = { getTask, downloadSource, downloadSourcesZip, authorizeVersionUpload, uploadVersion, viewVersion, submitTask };

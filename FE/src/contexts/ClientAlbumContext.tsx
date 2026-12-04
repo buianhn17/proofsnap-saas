@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { isAxiosError } from "axios";
 import { getErrorMessage } from "../lib/errors";
 import { api } from "../lib/api";
@@ -17,6 +17,9 @@ interface AlbumResponse {
 export function ClientAlbumProvider({ children }: { children: ReactNode }) {
   const { albumId } = useParams<{ albumId: string }>();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const request = useRef<AbortController | null>(null);
+  const loaded = useRef(false);
   const [album, setAlbum] = useState<PublicAlbum | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -27,13 +30,18 @@ export function ClientAlbumProvider({ children }: { children: ReactNode }) {
   // Tải album rồi áp vào state. Gọi được từ effect (lần đầu) lẫn từ sự kiện (refetch) — mọi
   // setState đều nằm sau await, không chạy đồng bộ trong effect.
   const load = useCallback(
-    (isCancelled: () => boolean = () => false) => {
+    () => {
       if (!albumId) return Promise.resolve();
+      request.current?.abort();
+      const controller = new AbortController();
+      request.current = controller;
+      const isCancelled = () => controller.signal.aborted;
       return api
-        .get<AlbumResponse>(`/api/public/albums/${albumId}`)
+        .get<AlbumResponse>(`/api/public/albums/${albumId}`, { signal: controller.signal })
         .then(({ data }) => {
           if (isCancelled()) return;
           setError(null);
+          loaded.current = true;
           setAlbum(data.album);
           const nextAccess = data.access ?? LEGACY_ACCESS;
           // Security sprint — thiết bị chưa xác thực danh tính: chỉ xem, không chọn/ghi chú.
@@ -54,7 +62,7 @@ export function ClientAlbumProvider({ children }: { children: ReactNode }) {
             navigate(`/a/${albumId}${reason}`, { replace: true });
             return;
           }
-          setError(getErrorMessage(err, "Không tải được album"));
+          if (!loaded.current) setError(getErrorMessage(err, "Không tải được album"));
         })
         .finally(() => {
           if (!isCancelled()) setIsLoading(false);
@@ -63,14 +71,19 @@ export function ClientAlbumProvider({ children }: { children: ReactNode }) {
     [albumId, navigate]
   );
 
-  const refetch = useCallback(() => load(), [load]);
+  const refetch = load;
 
   useEffect(() => {
-    let cancelled = false;
-    void load(() => cancelled);
-    return () => {
-      cancelled = true;
+    void load();
+    return () => request.current?.abort();
+  }, [load, pathname]);
+
+  useEffect(() => {
+    const refreshVisible = () => {
+      if (document.visibilityState === "visible") void load();
     };
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => document.removeEventListener("visibilitychange", refreshVisible);
   }, [load]);
 
   return (
